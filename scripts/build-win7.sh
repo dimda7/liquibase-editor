@@ -18,12 +18,12 @@ x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror \
 # Resolve compatibility symbols before the linker sees Rust's import libraries.
 cat > "$compat/linker" <<'EOF'
 #!/usr/bin/env bash
-exec x86_64-w64-mingw32-gcc "$FILE_PICKER_WIN7_COMPAT" "$@"
+exec x86_64-w64-mingw32-gcc "$EDITOR_WIN7_COMPAT" "$@"
 EOF
 chmod +x "$compat/linker"
 
-FILE_PICKER_WIN7_COMPAT="$compat/win7-compat.o" \
-cargo rustc --locked --release --bin file-picker --target "$target" \
+EDITOR_WIN7_COMPAT="$compat/win7-compat.o" \
+cargo rustc --locked --release --bin liquibase-editor --target "$target" \
     --target-dir "$output" --no-default-features -- \
     -C "linker=$compat/linker" \
     -C "link-arg=-B$lld_directory/" -C link-arg=-fuse-ld=lld \
@@ -31,7 +31,7 @@ cargo rustc --locked --release --bin file-picker --target "$target" \
     -C link-arg=-Wl,--major-os-version,6,--minor-os-version,1 \
     -C link-arg=-Wl,--major-subsystem-version,6,--minor-subsystem-version,1
 
-executable="$output/$target/release/file-picker.exe"
+executable="$output/$target/release/liquibase-editor.exe"
 headers="$compat/pe-headers.txt"
 x86_64-w64-mingw32-objdump -p "$executable" > "$headers"
 imports=$(awk '/The Import Tables/ { in_imports=1 } /The Function Table/ { in_imports=0 } in_imports' "$headers")
@@ -46,5 +46,5 @@ if grep -Eq 'reloc[[:space:]].*HIGHLOW' "$headers"; then
     exit 1
 fi
 
-cp -- "$executable" "$output/file-picker.exe"
-printf '%s\n' "$output/file-picker.exe"
+cp -- "$executable" "$output/liquibase-editor.exe"
+printf '%s\n' "$output/liquibase-editor.exe"

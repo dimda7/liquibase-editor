@@ -1,147 +1,615 @@
-//! Owns the file picker state and drives background directory reads.
-
+//! Application state, action routing and asynchronous persistence.
+use crate::{
+    changelog::Form,
+    filesystem::Directory,
+    project::Project,
+    storage::{Catalog, Preferences},
+    ui::{self, Action, browser},
+    worker::{self, Job, Reply},
+};
+use eframe::egui::{self, Key, Modifiers, ViewportCommand};
 use std::{
-    io,
     path::PathBuf,
     sync::{Arc, mpsc},
-    thread,
+    time::{Duration, Instant},
 };
 
-use eframe::egui;
-
-use crate::{filesystem, ui};
-
-pub(crate) struct FilePicker {
-    directory: Option<filesystem::Directory>,
+struct Browser {
+    rollback: Option<String>,
+    directory: Option<Directory>,
+    path: PathBuf,
     address: String,
-    selected_file: Option<PathBuf>,
-    load: LoadState,
+    token: Option<Arc<()>>,
+    error: String,
+}
+enum Confirm {
+    Duplicates(Vec<String>),
+    Undo,
+    Discard(Box<Form>),
+}
+pub(crate) struct Editor {
+    jobs: Option<mpsc::Sender<Job>>,
+    replies: Option<mpsc::Receiver<Reply>>,
+    prefs: Preferences,
+    catalog: Catalog,
+    project: Option<Arc<Project>>,
+    version: String,
+    form: Form,
+    previous_form: Form,
+    view: ui::View,
+    browser: Option<Browser>,
+    confirm: Option<Confirm>,
+    busy: bool,
+    ready: bool,
+    message: String,
+    error: String,
+    save_due: Option<Instant>,
+    closing: bool,
+    stopped: bool,
 }
 
-enum LoadState {
-    Idle,
-    Loading {
-        path: PathBuf,
-        result: mpsc::Receiver<io::Result<filesystem::Directory>>,
-        // The worker holds a weak reference so dropping the request cancels its scan.
-        _active: Arc<()>,
-    },
-    Failed {
-        path: PathBuf,
-        message: String,
-    },
-}
-
-impl FilePicker {
-    pub(crate) fn new(ctx: &egui::Context) -> Self {
-        let mut picker = Self {
-            directory: None,
-            address: ".".to_owned(),
-            selected_file: None,
-            load: LoadState::Idle,
+impl Editor {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let (jobs, replies, error) = match worker::start(ctx.clone()) {
+            Ok((jobs, replies)) => (Some(jobs), Some(replies), String::new()),
+            Err(error) => (None, None, error),
         };
-        picker.open(PathBuf::from("."), ctx);
-        picker
+        Self {
+            jobs,
+            replies,
+            error,
+            prefs: Preferences::default(),
+            catalog: Catalog::default(),
+            project: None,
+            version: String::new(),
+            form: Form::default(),
+            previous_form: Form::default(),
+            view: ui::View::default(),
+            browser: None,
+            confirm: None,
+            busy: false,
+            ready: false,
+            message: String::new(),
+            save_due: None,
+            closing: false,
+            stopped: false,
+        }
     }
 
-    fn open(&mut self, path: PathBuf, ctx: &egui::Context) {
-        if matches!(self.load, LoadState::Loading { .. }) {
+    fn send(&mut self, job: Job) {
+        if self.jobs.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
+            self.busy = false;
+            self.error = "Фоновая задача остановлена. Перезапустите программу.".into();
+        }
+    }
+    fn save(&mut self) {
+        if self.ready && !self.closing {
+            let editable = self
+                .project
+                .as_ref()
+                .is_some_and(|p| p.version(&self.version).is_ok_and(|v| v.active));
+            let version = if editable {
+                self.version.clone()
+            } else {
+                String::new()
+            };
+            self.send(Job::Save(
+                self.prefs.clone(),
+                version,
+                Box::new(self.form.clone()),
+            ));
+            self.save_due = None;
+        }
+    }
+    fn run(&mut self, job: Job) {
+        self.save();
+        self.busy = true;
+        self.error.clear();
+        self.send(job);
+    }
+    fn browse(&mut self, path: PathBuf) {
+        if let Some(browser) = &mut self.browser {
+            let token = Arc::new(());
+            browser.token = Some(token.clone());
+            browser.path = path.clone();
+            browser.error.clear();
+            self.send(Job::Browse(path, token))
+        }
+    }
+    fn theme(&self, ctx: &egui::Context) {
+        ctx.set_theme(match self.prefs.theme {
+            1 => egui::ThemePreference::Light,
+            2 => egui::ThemePreference::Dark,
+            _ => egui::ThemePreference::System,
+        });
+    }
+    fn changed(&mut self) {
+        self.previous_form.clone_from(&self.form);
+        if let Some(p) = &self.project
+            && let Ok(v) = p.version(&self.version)
+        {
+            self.view.preview = self.form.generate(&self.version, &p.ids, &v.indent);
+        }
+        self.save_due = Some(Instant::now() + Duration::from_millis(300));
+    }
+    fn receive(&mut self, ctx: &egui::Context, reply: Reply) {
+        match reply {
+            Reply::Ready(prefs, catalog) => {
+                self.ready = true;
+                self.prefs = prefs;
+                self.catalog = catalog;
+                self.theme(ctx);
+                let p = &self.prefs;
+                if p.width > 0. && p.height > 0. {
+                    ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(
+                        p.width, p.height,
+                    )));
+                    if p.positioned {
+                        ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(p.x, p.y)))
+                    }
+                }
+                let path = std::env::args_os()
+                    .nth(1)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.prefs.last.clone().into());
+                if !path.as_os_str().is_empty() {
+                    self.run(Job::Open(path, String::new()))
+                }
+            }
+            Reply::Loaded(project, version, form, catalog, message) => {
+                self.busy = false;
+                self.prefs.last = project.key();
+                self.view.address = ui::display_path(&project.master).into_owned();
+                self.project = Some(project);
+                self.version = version;
+                self.catalog = catalog;
+                self.view.reset_preview();
+                if let Some(form) = form {
+                    self.form = *form;
+                }
+                self.message = message;
+                self.changed();
+            }
+            Reply::Directory(token, result) => {
+                if let Some(b) = &mut self.browser
+                    && b.token
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &token))
+                {
+                    b.token = None;
+                    match result {
+                        Ok(dir) => {
+                            b.address = ui::display_path(&dir.path).into_owned();
+                            b.directory = Some(dir)
+                        }
+                        Err(e) => b.error = e,
+                    }
+                }
+            }
+            Reply::Preview(path, result) => {
+                if path == self.view.sql_path {
+                    self.view.set_sql(result.unwrap_or_else(|e| e))
+                }
+            }
+            Reply::Catalog(catalog) => {
+                self.catalog = catalog;
+                self.busy = false;
+            }
+            Reply::Confirm(files) => {
+                self.busy = false;
+                self.confirm = Some(Confirm::Duplicates(files))
+            }
+            Reply::Failed(e) => {
+                self.busy = false;
+                self.error = e;
+            }
+            Reply::Saved(result) => {
+                if let Err(error) = result {
+                    self.error = error
+                }
+            }
+            Reply::Stopped => {
+                self.stopped = true;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        }
+    }
+
+    fn action(&mut self, action: Action) {
+        match action {
+            Action::Open(path) => {
+                self.view.address = ui::display_path(&path).into_owned();
+                self.run(Job::Open(path, String::new()));
+            }
+            Action::Browse(rollback) => {
+                let path = self
+                    .project
+                    .as_ref()
+                    .map_or_else(|| PathBuf::from("."), |p| p.root().to_owned());
+                self.browser = Some(Browser {
+                    rollback,
+                    directory: None,
+                    path: path.clone(),
+                    address: ui::display_path(&path).into_owned(),
+                    token: None,
+                    error: String::new(),
+                });
+                self.browse(path);
+            }
+            Action::List(index, old, new) => {
+                self.run(Job::List(self.prefs.last.clone(), index, old, new))
+            }
+            other => {
+                let Some(project) = self.project.clone() else {
+                    return;
+                };
+                match other {
+                    Action::Version(version) => {
+                        if project.version(&version).is_ok_and(|v| !v.active) {
+                            self.save();
+                            self.version = version;
+                            self.form = Form::default();
+                            self.changed();
+                        } else {
+                            self.run(Job::Open(project.master.clone(), version))
+                        }
+                    }
+                    Action::Refresh => self.run(Job::Refresh(project, self.version.clone())),
+                    Action::Preview(path) => {
+                        self.view.select_sql(path.clone());
+                        self.send(Job::Preview(project, path));
+                    }
+                    Action::Apply => self.run(Job::Apply(
+                        project,
+                        self.version.clone(),
+                        Box::new(self.form.clone()),
+                        false,
+                    )),
+                    Action::Undo => self.confirm = Some(Confirm::Undo),
+                    Action::Clear => {
+                        let cleared = Form {
+                            author: self.form.author.clone(),
+                            prefix: self.form.prefix.clone(),
+                            context: self.form.context.clone(),
+                            flags: self.form.flags.clone(),
+                            ..Default::default()
+                        };
+                        if self.form.manual {
+                            self.confirm = Some(Confirm::Discard(Box::new(cleared)));
+                        } else {
+                            self.form = cleared;
+                        }
+                    }
+                    Action::Manual => {
+                        if self.form.manual {
+                            let mut next = self.form.clone();
+                            next.manual = false;
+                            next.xml.clear();
+                            self.confirm = Some(Confirm::Discard(Box::new(next)));
+                        } else {
+                            self.form.xml = self.view.preview.clone();
+                            self.form.manual = true;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    fn browser(&mut self, ctx: &egui::Context) {
+        let Some(b) = &mut self.browser else { return };
+        let status = if b.token.is_some() {
+            browser::Status::Loading(&b.path)
+        } else if !b.error.is_empty() {
+            browser::Status::Failed(&b.path, &b.error)
+        } else {
+            browser::Status::Idle
+        };
+        let mut open = true;
+        let mut action = None;
+        let title = if b.rollback.is_some() {
+            "Выберите SQL отката"
+        } else {
+            "Выберите master.xml"
+        };
+        egui::Window::new(title)
+            .open(&mut open)
+            .default_size([700., 460.])
+            .show(ctx, |ui| {
+                action = browser::show(ui, &mut b.address, b.directory.as_ref(), status);
+            });
+        if !open || ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.browser = None;
             return;
         }
-        let (sender, result) = mpsc::channel();
-        let target = path.clone();
-        let ctx = ctx.clone();
-        let active = Arc::new(());
-        let request = Arc::downgrade(&active);
-        let worker = thread::Builder::new()
-            .name("directory-reader".to_owned())
-            .spawn(move || {
-                let directory = filesystem::read_directory(&target, || request.strong_count() == 0);
-                // A cancelled request drops its receiver and needs no repaint.
-                if sender.send(directory).is_ok() {
-                    ctx.request_repaint();
+        match action {
+            Some(browser::Action::Open(path))
+                if b.rollback.is_none()
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("xml")) =>
+            {
+                self.browser = None;
+                self.action(Action::Open(path));
+            }
+            Some(browser::Action::Open(path)) => self.browse(path),
+            Some(browser::Action::Cancel) => b.token = None,
+            Some(browser::Action::Select(path)) => {
+                if let Some(target) = &b.rollback
+                    && let Some(project) = &self.project
+                {
+                    let Ok(name) = path.strip_prefix(project.root()) else {
+                        b.error = "Выберите SQL внутри проекта".into();
+                        return;
+                    };
+                    let name = name.to_string_lossy().replace('\\', "/");
+                    if !project.files.contains(&name) {
+                        b.error = "Выберите SQL внутри проекта".into();
+                        return;
+                    }
+                    if let Some(item) = self.form.items.iter_mut().find(|i| &i.path == target) {
+                        item.rollback = name.clone();
+                        item.rollback_search = name;
+                    }
+                    self.browser = None;
+                } else if path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+                {
+                    self.browser = None;
+                    self.action(Action::Open(path))
+                } else {
+                    b.error = "Выберите XML проекта".into()
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn confirm(&mut self, ctx: &egui::Context) {
+        let Some(confirm) = &self.confirm else { return };
+        let mut accepted = false;
+        let modal = egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
+            ui.set_max_width(520.);
+            match confirm {
+                Confirm::Duplicates(files) => {
+                    ui.heading("Повторно подключить SQL?");
+                    egui::ScrollArea::vertical()
+                        .max_height(300.)
+                        .show(ui, |ui| {
+                            for file in files {
+                                ui.label(file);
+                            }
+                        });
+                }
+                Confirm::Undo => {
+                    ui.heading("Отменить последнее добавление в эту версию?");
+                }
+                Confirm::Discard(_) => {
+                    ui.heading("Заменить ручные правки XML данными формы?");
+                }
+            }
+            ui.horizontal(|ui| {
+                accepted = ui.button("Да, продолжить").clicked();
+                if ui.button("Отмена").clicked() {
+                    ui.close()
                 }
             });
-        self.load = match worker {
-            Ok(_) => LoadState::Loading {
-                path,
-                result,
-                _active: active,
-            },
-            Err(error) => LoadState::Failed {
-                path,
-                message: format!("Не удалось запустить чтение папки: {error}"),
-            },
-        };
-    }
-
-    fn poll_directory(&mut self) {
-        let LoadState::Loading { path, result, .. } = &self.load else {
-            return;
-        };
-        match result.try_recv() {
-            Ok(Ok(directory)) => {
-                self.address = ui::display_path(&directory.path).into_owned();
-                self.selected_file = None;
-                self.directory = Some(directory);
-                self.load = LoadState::Idle;
+        });
+        if accepted {
+            if let (Some(confirm), Some(p)) = (self.confirm.take(), self.project.clone()) {
+                match confirm {
+                    Confirm::Duplicates(_) => self.run(Job::Apply(
+                        p,
+                        self.version.clone(),
+                        Box::new(self.form.clone()),
+                        true,
+                    )),
+                    Confirm::Undo => self.run(Job::Undo(p, self.version.clone())),
+                    Confirm::Discard(next) => {
+                        self.form = *next;
+                        self.changed();
+                    }
+                }
             }
-            Ok(Err(error)) => {
-                self.load = LoadState::Failed {
-                    path: path.clone(),
-                    message: error.to_string(),
-                };
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.load = LoadState::Failed {
-                    path: path.clone(),
-                    message: "Чтение папки прервалось".to_owned(),
-                };
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
+        } else if modal.should_close() {
+            self.confirm = None
         }
     }
 }
 
-impl eframe::App for FilePicker {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let status = match &self.load {
-            LoadState::Idle => ui::Status::Idle,
-            LoadState::Loading { path, .. } => ui::Status::Loading(path),
-            LoadState::Failed { path, message } => ui::Status::Failed(path, message),
-        };
-        let action = egui::CentralPanel::default_margins()
-            .show(ui, |ui| {
-                ui::show(
-                    ui,
-                    &mut self.address,
-                    self.directory.as_ref(),
-                    self.selected_file.as_deref(),
-                    status,
-                )
-            })
-            .inner;
-        let Some(action) = action else {
-            return;
-        };
-        match action {
-            ui::Action::Open(path) => self.open(path, ui.ctx()),
-            ui::Action::Cancel => self.load = LoadState::Idle,
-            ui::Action::Select(path) => self.selected_file = Some(path),
-            ui::Action::CopyPath => {
-                if let Some(path) = self
-                    .selected_file
-                    .as_deref()
-                    .filter(|path| path.to_str().is_some())
-                {
-                    ui.ctx().copy_text(ui::display_path(path).into_owned());
+impl eframe::App for Editor {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        while let Some(rx) = &self.replies {
+            match rx.try_recv() {
+                Ok(reply) => self.receive(ctx, reply),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.replies = None;
+                    self.busy = false;
+                    if self.error.is_empty() && !self.stopped {
+                        self.error = "Фоновая задача остановлена".into()
+                    }
+                    break;
                 }
             }
         }
-        ui.ctx().request_repaint();
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.ready
+            && !self.stopped
+            && self.replies.is_some()
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            if !self.closing {
+                if !self.busy {
+                    self.save()
+                }
+                self.closing = true;
+                self.send(Job::Stop);
+            }
+        }
+        if let Some(due) = self.save_due {
+            if due <= Instant::now() {
+                self.save()
+            } else {
+                ctx.request_repaint_after(due.saturating_duration_since(Instant::now()))
+            }
+        }
     }
 
-    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_directory();
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let old_prefs = self.prefs.clone();
+        if self.ready {
+            ctx.input(|i| {
+                let viewport = i.viewport();
+                if viewport.maximized != Some(true) && viewport.minimized != Some(true) {
+                    if let Some(size) = viewport.inner_rect {
+                        self.prefs.width = size.width();
+                        self.prefs.height = size.height();
+                    }
+                    if let Some(rect) = viewport.outer_rect {
+                        self.prefs.x = rect.left();
+                        self.prefs.y = rect.top();
+                        self.prefs.positioned = true;
+                    }
+                }
+            });
+        }
+        let blocked = self.busy
+            || self.closing
+            || !self.ready
+            || self.confirm.is_some()
+            || self.browser.is_some()
+            || self.view.settings;
+        let mut action = None;
+        let active = self
+            .project
+            .as_ref()
+            .is_some_and(|p| p.version(&self.version).is_ok_and(|v| v.active));
+        if !blocked {
+            let shortcut = |key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
+            if shortcut(Key::O) {
+                action = Some(Action::Browse(None))
+            }
+            if shortcut(Key::F) {
+                self.view.focus_search = true;
+            }
+            if active && shortcut(Key::Enter) {
+                action = Some(Action::Apply)
+            }
+            let typing = ctx
+                .memory(|m| m.focused())
+                .is_some_and(|id| egui::TextEdit::load_state(&ctx, id).is_some());
+            if active && !typing && shortcut(Key::Z) {
+                action = Some(Action::Undo)
+            }
+            if ctx.input(|i| i.key_pressed(Key::F5)) {
+                action = Some(Action::Refresh)
+            }
+        }
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            if !self.error.is_empty() {
+                ui.colored_label(ui.visuals().error_fg_color, &self.error);
+                if !self.ready && ui.button("Повторить запуск").clicked() {
+                    *self = Self::new(&ctx);
+                }
+            }
+            if self.busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Обработка…");
+                });
+            }
+            ui.add_enabled_ui(!blocked, |ui| {
+                action = self
+                    .view
+                    .header(ui, self.project.as_deref(), &self.version, &self.catalog)
+                    .or(action.take());
+                ui.separator();
+                if let Some(project) = &self.project {
+                    egui::Panel::bottom("footer").show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(active, egui::Button::new("Применить  Ctrl+Enter"))
+                                .clicked()
+                            {
+                                action = Some(Action::Apply)
+                            }
+                            if ui.button("Очистить").clicked() {
+                                action = Some(Action::Clear)
+                            }
+                            ui.label(&self.message);
+                        });
+                    });
+                    action = self
+                        .view
+                        .editor(ui, project, &self.version, &mut self.form, &self.catalog)
+                        .or(action.take());
+                } else {
+                    ui.heading("Откройте проект Liquibase");
+                    ui.label("Выберите master.xml или введите путь к нему.");
+                    ui.horizontal(|ui| {
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut self.view.address)
+                                .hint_text("Путь к master.xml")
+                                .desired_width((ui.available_width() - 120.).max(90.)),
+                        );
+                        if ui.button("Открыть").clicked()
+                            || response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+                        {
+                            action = Some(Action::Open(self.view.address.trim().into()));
+                        }
+                    });
+                }
+            });
+        });
+        if self.view.settings {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.view.settings = false;
+            }
+            if !self.busy && self.confirm.is_none() {
+                action = self
+                    .view
+                    .settings(
+                        &ctx,
+                        &mut self.prefs,
+                        active.then_some(&mut self.form),
+                        &self.catalog,
+                    )
+                    .or(action)
+            }
+        }
+        self.browser(&ctx);
+        if let Some(action) = action {
+            self.action(action);
+            ctx.request_repaint();
+        }
+        if self.previous_form != self.form {
+            if self.previous_form.manual
+                && self.form.manual
+                && self.previous_form.xml == self.form.xml
+                && self.confirm.is_none()
+            {
+                let mut next = std::mem::replace(&mut self.form, self.previous_form.clone());
+                next.manual = false;
+                next.xml.clear();
+                self.confirm = Some(Confirm::Discard(Box::new(next)));
+            } else {
+                self.changed()
+            }
+            ctx.request_repaint();
+        }
+        self.confirm(&ctx);
+        if self.prefs.theme != old_prefs.theme {
+            self.theme(&ctx)
+        }
+        if self.ready && (old_prefs != self.prefs || self.save_due.is_some()) {
+            if self.prefs != old_prefs {
+                self.save_due = Some(Instant::now() + Duration::from_millis(300))
+            }
+            ctx.request_repaint_after(Duration::from_millis(320));
+        }
     }
 }

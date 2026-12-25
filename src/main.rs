@@ -1,21 +1,25 @@
-//! Launches the desktop file picker.
+//! Launches the Liquibase changelog editor.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod changelog;
 mod filesystem;
+mod project;
+mod storage;
 mod ui;
+mod worker;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default().with_inner_size([720.0, 500.0]),
+        viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1200.0, 800.0]),
         ..Default::default()
     };
 
     let result = eframe::run_native(
-        "Выбор файла",
+        "Liquibase ChangeSet Editor",
         options,
-        Box::new(|context| Ok(Box::new(app::FilePicker::new(&context.egui_ctx)))),
+        Box::new(|context| Ok(Box::new(app::Editor::new(&context.egui_ctx)))),
     );
     #[cfg(windows)]
     if let Err(error) = &result {
@@ -39,7 +43,7 @@ fn show_startup_error(error: &eframe::Error) {
     let text: Vec<u16> = format!("Не удалось запустить программу.\r\n\r\n{error}\0")
         .encode_utf16()
         .collect();
-    let title: Vec<u16> = "Выбор файла\0".encode_utf16().collect();
+    let title: Vec<u16> = "Liquibase ChangeSet Editor\0".encode_utf16().collect();
 
     // SAFETY: Both UTF-16 strings are NUL-terminated and live until the call
     // returns. A null window handle is valid for an unowned message box.
