@@ -1,13 +1,17 @@
 //! Editor widgets, browser and read-only previews.
 pub(crate) mod browser;
+mod parameters;
 mod path;
 mod sql;
+pub(crate) mod theme;
+mod xml;
 use crate::{
-    changelog::{Flags, Form, Item},
+    changelog::{Form, Item},
     project::Project,
     storage::{Catalog, Preferences},
 };
-use eframe::egui::{self, ComboBox, Panel, ScrollArea, TextEdit, Ui};
+use eframe::egui::{self, Button, ComboBox, Panel, RichText, ScrollArea, TextEdit, Ui};
+use parameters::{field, flags};
 pub(crate) use path::display_path;
 use std::{collections::BTreeSet, path::PathBuf};
 
@@ -19,6 +23,14 @@ enum Tab {
     Current,
     History,
 }
+#[derive(Default, PartialEq)]
+enum Workspace {
+    Files,
+    #[default]
+    Preview,
+    Parameters,
+}
+
 #[derive(Default)]
 pub(crate) struct View {
     pub address: String,
@@ -31,7 +43,9 @@ pub(crate) struct View {
     sql_text: String,
     sql_lines: Vec<usize>,
     pub preview: String,
+    preview_lines: Vec<usize>,
     tab: Tab,
+    workspace: Workspace,
     collapsed: BTreeSet<String>,
     section: usize,
     old: String,
@@ -51,181 +65,6 @@ pub(crate) enum Action {
     Manual,
 }
 
-fn field(ui: &mut Ui, label: &str, value: &mut String, choices: &[String], hint: &str) {
-    ui.push_id(label, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(label);
-            ui.add(
-                TextEdit::singleline(value)
-                    .hint_text(hint)
-                    .desired_width(132.),
-            );
-            if !choices.is_empty() {
-                ComboBox::from_id_salt("choices")
-                    .width(25.)
-                    .show_ui(ui, |ui| {
-                        for choice in choices {
-                            ui.selectable_value(value, choice.clone(), choice);
-                        }
-                    });
-            }
-        });
-    });
-}
-fn flags(ui: &mut Ui, f: &mut Flags) {
-    ui.horizontal_wrapped(|ui| {
-        ui.checkbox(&mut f.on_change, "runOnChange");
-        ui.checkbox(&mut f.transaction, "runInTransaction");
-        ui.checkbox(&mut f.split, "splitStatements");
-        ui.checkbox(&mut f.strip, "stripComments");
-        ui.checkbox(&mut f.relative, "relativeToChangelogFile");
-    });
-}
-
-fn parameters(
-    ui: &mut Ui,
-    form: &mut Form,
-    catalog: &Catalog,
-    project: &Project,
-) -> Option<Action> {
-    let mut action = None;
-    ui.heading("Параметры changeSet");
-    ui.horizontal_wrapped(|ui| {
-        field(
-            ui,
-            "Автор",
-            &mut form.author,
-            &catalog.lists[0],
-            "Введите автора",
-        );
-        field(ui, "Префикс", &mut form.prefix, &catalog.lists[2], "GROM");
-        field(ui, "Номер", &mut form.number, &[], "6500");
-    });
-    let task = form.task();
-    ui.horizontal_wrapped(|ui| {
-        field(ui, "Context", &mut form.context, &catalog.lists[1], "grom");
-        field(ui, "Labels", &mut form.labels, &[], &task);
-    });
-    flags(ui, &mut form.flags);
-    ui.add(
-        TextEdit::singleline(&mut form.comment)
-            .hint_text("Комментарий к изменениям")
-            .desired_width(f32::INFINITY),
-    );
-    ui.separator();
-    ui.strong(format!("Выбранные файлы ({})", form.items.len()));
-    if form.items.is_empty() {
-        ui.weak("Отметьте SQL-файлы в дереве слева.");
-    }
-    let ids = form.ids(&project.ids);
-    let count = form.items.len();
-    let mut reorder = None;
-    for (i, item) in form.items.iter_mut().enumerate() {
-        ui.push_id(item.path.as_str(), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(i > 0, egui::Button::new("↑")).clicked() {
-                    reorder = Some((i, i - 1))
-                }
-                if ui
-                    .add_enabled(i + 1 < count, egui::Button::new("↓"))
-                    .clicked()
-                {
-                    reorder = Some((i, i + 1))
-                }
-                if ui.button("×").on_hover_text("Убрать из списка").clicked() {
-                    reorder = Some((i, i))
-                }
-                ui.label(format!("{}.", i + 1));
-                if ui.link(&item.path).clicked() {
-                    action = Some(Action::Preview(item.path.clone()))
-                }
-                ui.label("ID");
-                ui.add(
-                    TextEdit::singleline(&mut item.id)
-                        .hint_text(&ids[i])
-                        .desired_width(145.),
-                );
-            });
-            if let Some(ids) = project.used.get(&item.path) {
-                ui.colored_label(
-                    ui.visuals().warn_fg_color,
-                    format!("Уже подключён — {}", ids.join(", ")),
-                );
-            }
-            if !item.rollback.is_empty() {
-                ui.small(format!("Откат — {}", item.rollback));
-            }
-            ui.collapsing("Параметры файла и rollback", |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    field(
-                        ui,
-                        "Context",
-                        &mut item.context,
-                        &catalog.lists[1],
-                        &form.context,
-                    );
-                    field(
-                        ui,
-                        "Labels",
-                        &mut item.labels,
-                        &[],
-                        if form.labels.is_empty() {
-                            &task
-                        } else {
-                            &form.labels
-                        },
-                    );
-                });
-                let mut own = item.flags.is_some();
-                if ui.checkbox(&mut own, "Свои флажки").changed() {
-                    item.flags = own.then(|| form.flags.clone())
-                }
-                if let Some(local) = &mut item.flags {
-                    flags(ui, local)
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Выбрать rollback…").clicked() {
-                        action = Some(Action::Browse(Some(item.path.clone())))
-                    }
-                    if !item.rollback.is_empty() {
-                        ui.label(&item.rollback);
-                        if ui.button("Убрать откат").clicked() {
-                            item.rollback.clear();
-                            item.rollback_search.clear();
-                        }
-                    }
-                });
-            });
-            if !item.flags.as_ref().unwrap_or(&form.flags).relative {
-                field(
-                    ui,
-                    "Путь от корня поиска",
-                    &mut item.search_path,
-                    &[],
-                    "Путь SQL",
-                );
-                if !item.rollback.is_empty() {
-                    field(
-                        ui,
-                        "Путь отката",
-                        &mut item.rollback_search,
-                        &[],
-                        "Путь SQL",
-                    )
-                }
-            }
-        });
-    }
-    if let Some((i, j)) = reorder {
-        if i == j {
-            form.items.remove(i);
-        } else {
-            form.items.swap(i, j)
-        }
-    }
-    action
-}
-
 impl View {
     pub fn header(
         &mut self,
@@ -236,7 +75,33 @@ impl View {
     ) -> Option<Action> {
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
-            ui.heading("Liquibase");
+            ui.label(
+                RichText::new("Liquibase")
+                    .strong()
+                    .size(22.)
+                    .color(ui.visuals().hyperlink_color),
+            );
+            if let Some(project) = project {
+                let master = project
+                    .master
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                let folder = project
+                    .root()
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                ui.add(
+                    egui::Label::new(RichText::new(format!("{folder}  /  {master}")).strong())
+                        .truncate(),
+                )
+                .on_hover_text(display_path(&project.master).as_ref());
+                if ui.button("Копировать путь").clicked() {
+                    ui.ctx()
+                        .copy_text(display_path(&project.master).into_owned());
+                }
+            }
             if ui
                 .button("Открыть…")
                 .on_hover_text("Выбрать master.xml  Ctrl+O")
@@ -260,15 +125,14 @@ impl View {
             if ui.button("Настройки").clicked() {
                 self.settings = true
             }
-            if let Some(project) = project {
-                ui.label(display_path(&project.master).as_ref());
-            }
         });
         if let Some(project) = project {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Версия");
                 ComboBox::from_id_salt("version")
+                    .width(200.)
                     .selected_text(version)
+                    .truncate()
                     .show_ui(ui, |ui| {
                         for v in &project.versions {
                             if !v.active && !self.all {
@@ -283,7 +147,9 @@ impl View {
                                 action = Some(Action::Version(v.name.clone()))
                             }
                         }
-                    });
+                    })
+                    .response
+                    .on_hover_text(version);
                 ui.checkbox(&mut self.all, "Все версии");
                 if ui.button("Обновить  F5").clicked() {
                     action = Some(Action::Refresh)
@@ -302,6 +168,100 @@ impl View {
         action
     }
 
+    pub fn welcome(&mut self, ui: &mut Ui, enabled: bool, loading: bool) -> Option<Action> {
+        let mut action = None;
+        ScrollArea::vertical().show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.add_space((ui.available_height() * 0.16).clamp(16., 100.));
+                let width = (ui.available_width() - 24.).clamp(1., 510.);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 0.),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        theme::card(ui).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.heading("Откройте проект Liquibase");
+                            ui.weak("Выберите master.xml или введите путь к нему.");
+                            ui.add_space(8.);
+                            ui.add_enabled_ui(enabled, |ui| {
+                                let response = ui.add(
+                                    TextEdit::singleline(&mut self.address)
+                                        .hint_text("Путь к master.xml")
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    let has_address = !self.address.trim().is_empty();
+                                    if theme::primary(ui, has_address, "Открыть").clicked()
+                                        || response.lost_focus()
+                                            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                                            && has_address
+                                    {
+                                        action = Some(Action::Open(self.address.trim().into()));
+                                    }
+                                    if ui.button("Выбрать файл…").clicked() {
+                                        action = Some(Action::Browse(None));
+                                    }
+                                });
+                            });
+                            if loading {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Загрузка…");
+                                });
+                            }
+                        })
+                    },
+                );
+            });
+        });
+        action
+    }
+
+    pub fn footer(
+        &self,
+        ui: &mut Ui,
+        active: bool,
+        blocked: bool,
+        busy: bool,
+        message: &str,
+        form: &Form,
+    ) -> Option<Action> {
+        let mut action = None;
+        ui.with_layout(
+            egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+            |ui| {
+                if theme::primary(ui, active && !blocked, "Применить")
+                    .on_hover_text("Ctrl+Enter")
+                    .clicked()
+                {
+                    action = Some(Action::Apply);
+                }
+                if ui.add_enabled(!blocked, Button::new("Очистить")).clicked() {
+                    action = Some(Action::Clear);
+                }
+                if ui.available_width() >= 280. {
+                    ui.weak("Ctrl+Enter");
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if busy {
+                        ui.spinner();
+                        ui.label("Обработка…");
+                    } else if !message.is_empty() {
+                        ui.add(egui::Label::new(message).truncate())
+                            .on_hover_text(message);
+                    } else if !active {
+                        ui.weak("Режим просмотра");
+                    } else if form.manual {
+                        ui.label("Ручное редактирование XML");
+                    } else {
+                        ui.label(format!("Выбрано SQL: {}", form.items.len()));
+                    }
+                });
+            },
+        );
+        action
+    }
+
     fn tree(
         &mut self,
         ui: &mut Ui,
@@ -310,6 +270,8 @@ impl View {
         form: &mut Form,
     ) -> Option<Action> {
         let mut action = None;
+        ui.heading("SQL-файлы");
+        ui.add_space(4.);
         let response = ui.add(
             TextEdit::singleline(&mut self.search)
                 .desired_width(f32::INFINITY)
@@ -355,7 +317,8 @@ impl View {
                 rows.push((path.as_str(), depth, false))
             }
         }
-        ui.small(format!("Новых {new}   ·   Всего {total}"));
+        ui.weak(format!("Новых {new}   ·   Всего {total}"));
+        ui.separator();
         if rows.is_empty() {
             ui.weak("Нет подходящих SQL-файлов");
         }
@@ -365,11 +328,16 @@ impl View {
                 let name = path.rsplit('/').next().unwrap_or(path);
                 ui.push_id(path, |ui| {
                     ui.horizontal(|ui| {
-                        ui.add_space(depth as f32 * 12.);
+                        ui.add_space((depth as f32 * 10.).min(ui.available_width() * 0.2));
                         if folder {
                             let closed = self.collapsed.contains(path) && filter.is_empty();
                             let label = format!("{} {name}", if closed { "▶" } else { "▼" });
-                            if ui.button(label).clicked() && !self.collapsed.remove(path) {
+                            if ui
+                                .add(Button::new(label).truncate().frame(false))
+                                .on_hover_text(path)
+                                .clicked()
+                                && !self.collapsed.remove(path)
+                            {
                                 self.collapsed.insert(path.to_owned());
                             }
                         } else {
@@ -400,15 +368,21 @@ impl View {
                                     form.items.retain(|item| item.path != path)
                                 }
                             }
-                            let label = if let Some(ids) = project.used.get(path) {
-                                format!("✓ {name}  {}", ids.join(", "))
+                            let used = project.used.get(path);
+                            let (status, color) = if used.is_some() {
+                                ("✓", ui.visuals().weak_text_color())
                             } else {
-                                name.to_owned()
+                                ("Новый", ui.visuals().hyperlink_color)
                             };
+                            ui.label(RichText::new(status).small().strong().color(color))
+                                .on_hover_text(used.map_or_else(
+                                    || "Ещё не подключён".to_owned(),
+                                    |ids| format!("Подключён в {}", ids.join(", ")),
+                                ));
                             if ui
-                                .add(
-                                    egui::Button::selectable(self.sql_path == path, label)
-                                        .truncate(),
+                                .add_sized(
+                                    [ui.available_width(), height],
+                                    Button::selectable(self.sql_path == path, name).truncate(),
                                 )
                                 .on_hover_text(path)
                                 .clicked()
@@ -429,16 +403,20 @@ impl View {
         self.sql_lines.clear();
         self.tab = Tab::Xml;
     }
+    pub fn set_preview(&mut self, text: String) {
+        self.preview_lines = line_starts(&text);
+        self.preview = text;
+    }
+
     pub fn set_sql(&mut self, text: String) {
-        self.sql_lines = std::iter::once(0)
-            .chain(text.match_indices('\n').map(|(i, _)| i + 1))
-            .collect();
+        self.sql_lines = line_starts(&text);
         self.sql_text = text;
     }
     pub fn select_sql(&mut self, path: String) {
         self.sql_path = path;
         self.set_sql("Чтение SQL…".into());
         self.tab = Tab::Sql;
+        self.workspace = Workspace::Preview;
     }
     pub fn editor(
         &mut self,
@@ -450,77 +428,137 @@ impl View {
     ) -> Option<Action> {
         let mut action = None;
         let Ok(current) = project.version(version) else {
+            ui.weak("Нет доступных версий ChangeLog.");
             return None;
         };
-        Panel::bottom("preview")
-            .default_size(255.)
-            .resizable(true)
-            .size_range(100.0..=ui.available_height().max(220.) * 0.7)
+        let width = ui.available_width();
+        let compact = width < 880.;
+        let fields = |ui: &mut Ui, form: &mut Form| {
+            ScrollArea::vertical()
+                .id_salt("fields")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if !current.active {
+                        ui.strong("Версия отключена. Доступен только просмотр.");
+                    }
+                    ui.add_enabled_ui(current.active, |ui| {
+                        parameters::show(ui, form, catalog, project)
+                    })
+                    .inner
+                })
+                .inner
+        };
+        if compact {
+            if self.focus_search {
+                self.workspace = Workspace::Files;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.workspace, Workspace::Files, "Файлы");
+                ui.selectable_value(&mut self.workspace, Workspace::Preview, "Просмотр");
+                ui.selectable_value(&mut self.workspace, Workspace::Parameters, "Параметры");
+            });
+            ui.separator();
+            match self.workspace {
+                Workspace::Files => return self.tree(ui, project, version, form),
+                Workspace::Parameters => return fields(ui, form),
+                Workspace::Preview => {}
+            }
+        } else {
+            let side = egui::Frame::new()
+                .fill(ui.visuals().panel_fill)
+                .inner_margin(12);
+            Panel::left("tree")
+                .default_size(270.)
+                .size_range(200.0..=width * 0.34)
+                .resizable(true)
+                .frame(side)
+                .show(ui, |ui| action = self.tree(ui, project, version, form));
+            Panel::right("parameters")
+                .default_size(320.)
+                .size_range(250.0..=width * 0.39)
+                .resizable(true)
+                .frame(side)
+                .show(ui, |ui| action = fields(ui, form).or(action.take()));
+        }
+
+        egui::CentralPanel::no_frame()
+            .frame(theme::surface(ui))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut self.tab, Tab::Xml, "Предпросмотр XML");
-                    ui.selectable_value(&mut self.tab, Tab::Sql, "Содержимое SQL");
-                    ui.selectable_value(&mut self.tab, Tab::Current, "Текущий ChangeLog");
+                    ui.selectable_value(&mut self.tab, Tab::Xml, "XML");
+                    ui.selectable_value(&mut self.tab, Tab::Sql, "SQL");
+                    ui.selectable_value(&mut self.tab, Tab::Current, "ChangeLog");
                     ui.selectable_value(&mut self.tab, Tab::History, "Журнал");
-                    if current.active
-                        && self.tab == Tab::Xml
-                        && ui
-                            .selectable_label(form.manual, "Редактировать XML")
-                            .clicked()
-                    {
-                        action = Some(Action::Manual)
-                    }
                 });
-                if self.tab == Tab::Sql {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(&self.sql_path);
-                        if ui.button("Копировать SQL").clicked() {
-                            ui.ctx().copy_text(self.sql_text.clone())
+                ui.add_space(4.);
+                match self.tab {
+                    Tab::Xml if current.active => {
+                        let label = if form.manual {
+                            "Вернуться к форме"
+                        } else {
+                            "Редактировать XML"
+                        };
+                        if ui.button(label).clicked() {
+                            action = Some(Action::Manual);
                         }
-                    });
-                    sql::show(ui, &self.sql_text, &self.sql_lines);
-                    return;
-                }
-                ScrollArea::both()
-                    .id_salt("source")
-                    .show(ui, |ui| match self.tab {
-                        Tab::Xml if form.manual => {
+                    }
+                    Tab::Sql if !self.sql_path.is_empty() => {
+                        ui.horizontal_wrapped(|ui| {
                             ui.add(
-                                TextEdit::multiline(&mut form.xml)
-                                    .code_editor()
-                                    .desired_width(ui.available_width())
-                                    .desired_rows(8),
-                            );
+                                egui::Label::new(RichText::new(&self.sql_path).strong()).truncate(),
+                            )
+                            .on_hover_text(&self.sql_path);
+                            if ui.button("Копировать SQL").clicked() {
+                                ui.ctx().copy_text(self.sql_text.clone());
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+                theme::card(ui).show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    match self.tab {
+                        Tab::Xml if form.manual => {
+                            ScrollArea::both().id_salt("manual_xml").show(ui, |ui| {
+                                ui.add(
+                                    TextEdit::multiline(&mut form.xml)
+                                        .code_editor()
+                                        .frame(egui::Frame::NONE)
+                                        .desired_width(ui.available_width())
+                                        .desired_rows(8),
+                                );
+                            });
                         }
-                        Tab::Xml => {
-                            ui.monospace(&self.preview);
+                        Tab::Xml if self.preview.is_empty() => {
+                            ui.weak("Отметьте SQL-файлы, чтобы увидеть XML.");
                         }
+                        Tab::Xml => xml::show(ui, &self.preview, &self.preview_lines),
+                        Tab::Sql if self.sql_path.is_empty() => {
+                            ui.weak("Откройте SQL-файл из списка.");
+                        }
+                        Tab::Sql => sql::show(ui, &self.sql_text, &self.sql_lines),
                         Tab::Current => {
-                            ui.monospace(&current.source);
+                            ScrollArea::both().id_salt("changelog").show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(RichText::new(&current.source).monospace())
+                                        .extend()
+                                        .selectable(true),
+                                );
+                            });
                         }
                         Tab::History => {
-                            for message in &catalog.history {
-                                ui.label(message);
-                            }
+                            ScrollArea::vertical().id_salt("history").show(ui, |ui| {
+                                if catalog.history.is_empty() {
+                                    ui.weak("Журнал пока пуст.");
+                                }
+                                for message in &catalog.history {
+                                    ui.label(message);
+                                }
+                            });
                         }
-                        Tab::Sql => unreachable!("SQL uses a virtualized list"),
-                    });
+                    }
+                });
             });
-        Panel::left("tree")
-            .default_size(360.)
-            .size_range(150.0..=ui.available_width().max(350.) * 0.55)
-            .resizable(true)
-            .show(ui, |ui| {
-                action = self.tree(ui, project, version, form).or(action.take());
-            });
-        ScrollArea::vertical().id_salt("fields").show(ui, |ui| {
-            if !current.active {
-                ui.strong("Версия отключена. Доступен только просмотр.");
-            }
-            ui.add_enabled_ui(current.active, |ui| {
-                action = parameters(ui, form, catalog, project).or(action.take());
-            });
-        });
         action
     }
 
@@ -538,9 +576,8 @@ impl View {
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Тема");
-                    for (i, label) in ["Системная", "Светлая", "Тёмная"].iter().enumerate()
-                    {
-                        ui.selectable_value(&mut prefs.theme, i as u8, *label);
+                    for (value, label) in theme::CHOICES {
+                        ui.selectable_value(&mut prefs.theme, value, label);
                     }
                 });
                 ui.horizontal_wrapped(|ui| {
@@ -628,4 +665,10 @@ impl View {
             });
         action
     }
+}
+
+fn line_starts(text: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(index, _)| index + 1))
+        .collect()
 }

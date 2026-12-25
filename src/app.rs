@@ -50,6 +50,7 @@ pub(crate) struct Editor {
 
 impl Editor {
     pub fn new(ctx: &egui::Context) -> Self {
+        ui::theme::install(ctx);
         let (jobs, replies, error) = match worker::start(ctx.clone()) {
             Ok((jobs, replies)) => (Some(jobs), Some(replies), String::new()),
             Err(error) => (None, None, error),
@@ -116,19 +117,13 @@ impl Editor {
             self.send(Job::Browse(path, token))
         }
     }
-    fn theme(&self, ctx: &egui::Context) {
-        ctx.set_theme(match self.prefs.theme {
-            1 => egui::ThemePreference::Light,
-            2 => egui::ThemePreference::Dark,
-            _ => egui::ThemePreference::System,
-        });
-    }
     fn changed(&mut self) {
         self.previous_form.clone_from(&self.form);
         if let Some(p) = &self.project
             && let Ok(v) = p.version(&self.version)
         {
-            self.view.preview = self.form.generate(&self.version, &p.ids, &v.indent);
+            self.view
+                .set_preview(self.form.generate(&self.version, &p.ids, &v.indent));
         }
         self.save_due = Some(Instant::now() + Duration::from_millis(300));
     }
@@ -138,7 +133,7 @@ impl Editor {
                 self.ready = true;
                 self.prefs = prefs;
                 self.catalog = catalog;
-                self.theme(ctx);
+                ui::theme::select(ctx, self.prefs.theme);
                 let p = &self.prefs;
                 if p.width > 0. && p.height > 0. {
                     ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(
@@ -509,62 +504,47 @@ impl eframe::App for Editor {
                 action = Some(Action::Refresh)
             }
         }
-        egui::CentralPanel::default_margins().show(ui, |ui| {
-            if !self.error.is_empty() {
-                ui.colored_label(ui.visuals().error_fg_color, &self.error);
-                if !self.ready && ui.button("Повторить запуск").clicked() {
-                    *self = Self::new(&ctx);
-                }
-            }
-            if self.busy {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Обработка…");
+        egui::Panel::top("header")
+            .frame(ui::theme::surface(ui))
+            .show(ui, |ui| {
+                ui.add_enabled_ui(!blocked, |ui| {
+                    action = self
+                        .view
+                        .header(ui, self.project.as_deref(), &self.version, &self.catalog)
+                        .or(action.take());
                 });
-            }
+                if !self.error.is_empty() {
+                    ui.colored_label(ui.visuals().error_fg_color, &self.error);
+                    if !self.ready && ui.button("Повторить запуск").clicked() {
+                        *self = Self::new(&ctx);
+                    }
+                }
+            });
+        if let Some(project) = &self.project {
+            egui::Panel::bottom("footer")
+                .frame(ui::theme::surface(ui))
+                .show(ui, |ui| {
+                    action = self
+                        .view
+                        .footer(ui, active, blocked, self.busy, &self.message, &self.form)
+                        .or(action.take());
+                });
             ui.add_enabled_ui(!blocked, |ui| {
                 action = self
                     .view
-                    .header(ui, self.project.as_deref(), &self.version, &self.catalog)
+                    .editor(ui, project, &self.version, &mut self.form, &self.catalog)
                     .or(action.take());
-                ui.separator();
-                if let Some(project) = &self.project {
-                    egui::Panel::bottom("footer").show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add_enabled(active, egui::Button::new("Применить  Ctrl+Enter"))
-                                .clicked()
-                            {
-                                action = Some(Action::Apply)
-                            }
-                            if ui.button("Очистить").clicked() {
-                                action = Some(Action::Clear)
-                            }
-                            ui.label(&self.message);
-                        });
-                    });
-                    action = self
-                        .view
-                        .editor(ui, project, &self.version, &mut self.form, &self.catalog)
-                        .or(action.take());
-                } else {
-                    ui.heading("Откройте проект Liquibase");
-                    ui.label("Выберите master.xml или введите путь к нему.");
-                    ui.horizontal(|ui| {
-                        let response = ui.add(
-                            egui::TextEdit::singleline(&mut self.view.address)
-                                .hint_text("Путь к master.xml")
-                                .desired_width((ui.available_width() - 120.).max(90.)),
-                        );
-                        if ui.button("Открыть").clicked()
-                            || response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
-                        {
-                            action = Some(Action::Open(self.view.address.trim().into()));
-                        }
-                    });
-                }
             });
-        });
+        } else {
+            action = self
+                .view
+                .welcome(
+                    ui,
+                    !blocked,
+                    self.busy || !self.ready && self.error.is_empty(),
+                )
+                .or(action.take());
+        }
         if self.view.settings {
             if ctx.input(|i| i.key_pressed(Key::Escape)) {
                 self.view.settings = false;
@@ -603,7 +583,7 @@ impl eframe::App for Editor {
         }
         self.confirm(&ctx);
         if self.prefs.theme != old_prefs.theme {
-            self.theme(&ctx)
+            ui::theme::select(&ctx, self.prefs.theme)
         }
         if self.ready && (old_prefs != self.prefs || self.save_due.is_some()) {
             if self.prefs != old_prefs {
