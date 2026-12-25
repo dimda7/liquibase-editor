@@ -1,0 +1,11 @@
+[package]
+name = "file-picker"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["accesskit"]
+accesskit = ["eframe/accesskit"]
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
