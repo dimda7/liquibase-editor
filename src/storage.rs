@@ -99,6 +99,39 @@ impl Storage {
         .collect()
     }
 
+    pub fn liquibase_project_paths(&self, current: Option<&Path>) -> Result<Vec<String>> {
+        let mut query = self.0.prepare(
+            "SELECT DISTINCT project FROM liquibase_profiles WHERE project <> ? ORDER BY project",
+        ).map_err(error)?;
+        query
+            .query_map(
+                [current.map_or_else(String::new, |path| path.to_string_lossy().into_owned())],
+                |row| row.get(0),
+            )
+            .map_err(error)?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(error)
+    }
+
+    pub fn copy_liquibase_profiles(&mut self, master: &Path, profiles: &[Profile]) -> Result<()> {
+        let tx = self.0.transaction().map_err(error)?;
+        {
+            let mut insert = tx
+                .prepare("INSERT INTO liquibase_profiles(project, name, data) VALUES(?, ?, ?)")
+                .map_err(error)?;
+            for profile in profiles {
+                insert
+                    .execute(params![
+                        master.to_string_lossy(),
+                        profile.name,
+                        encode(profile)?
+                    ])
+                    .map_err(error)?;
+            }
+        }
+        tx.commit().map_err(error)
+    }
+
     pub fn liquibase_profile(&self, master: &Path, id: i64) -> Result<(Profile, Option<Vec<u8>>)> {
         let (data, credential): (String, _) = self
             .0
@@ -119,7 +152,7 @@ impl Storage {
         &self,
         master: &Path,
         profile: &Profile,
-        credential: Option<Vec<u8>>,
+        credential: Option<Option<Vec<u8>>>,
     ) -> Result<i64> {
         let data = encode(profile)?;
         let project = master.to_string_lossy();
@@ -128,7 +161,7 @@ impl Storage {
                 .query_row(
                     "INSERT INTO liquibase_profiles(project, name, data, credential)
                  VALUES(?, ?, ?, ?) RETURNING id",
-                    params![project, profile.name, data, credential],
+                    params![project, profile.name, data, credential.flatten()],
                     |row| row.get(0),
                 )
                 .map_err(error)
@@ -136,9 +169,16 @@ impl Storage {
             self.0
                 .query_row(
                     "UPDATE liquibase_profiles SET name=?1, data=?2,
-                    credential=coalesce(?3, credential)
-                 WHERE project=?4 AND id=?5 RETURNING id",
-                    params![profile.name, data, credential, project, profile.id],
+                    credential=CASE WHEN ?3 THEN ?4 ELSE credential END
+                 WHERE project=?5 AND id=?6 RETURNING id",
+                    params![
+                        profile.name,
+                        data,
+                        credential.is_some(),
+                        credential.flatten(),
+                        project,
+                        profile.id
+                    ],
                     |row| row.get(0),
                 )
                 .optional()

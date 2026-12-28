@@ -14,6 +14,7 @@ pub(crate) enum Action {
     New,
     Edit,
     Import,
+    CopyProfiles,
     Save,
     SaveExecutable,
     Version,
@@ -23,7 +24,7 @@ pub(crate) enum Action {
 
 pub(crate) struct Draft {
     pub profile: Profile,
-    pub password: Secret,
+    pub password: Option<Secret>,
     pub remember: bool,
 }
 
@@ -31,6 +32,8 @@ pub(crate) struct View<'a> {
     pub tab: &'a mut Tab,
     pub has_project: bool,
     pub profiles: &'a [Profile],
+    pub previous_projects: &'a [String],
+    pub previous: &'a mut String,
     pub selected: &'a mut Option<i64>,
     pub draft: &'a mut Option<Draft>,
     pub executable: &'a mut String,
@@ -40,6 +43,7 @@ pub(crate) struct View<'a> {
     pub running: Option<Operation>,
     pub enabled: bool,
     pub output: &'a str,
+    pub output_target: &'a str,
     pub diagnostics: &'a str,
     pub can_export: bool,
     pub feedback: &'a str,
@@ -91,7 +95,43 @@ pub(crate) fn window(ctx: &Context, open: &mut bool, view: View<'_>) -> Option<A
                         view.import_path,
                         view.has_project,
                         &mut action,
-                    )
+                    );
+                    if view.has_project
+                        && view.draft.is_none()
+                        && !view.previous_projects.is_empty()
+                    {
+                        ui.collapsing(
+                            "Профили из перенесённой базы",
+                            |ui| {
+                                egui::ComboBox::from_id_salt("previous-project")
+                                    .selected_text(if view.previous.is_empty() {
+                                        "Выберите прежний путь проекта"
+                                    } else {
+                                        view.previous.as_str()
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for path in view.previous_projects {
+                                            ui.push_id(path, |ui| {
+                                                ui.selectable_value(
+                                                    view.previous,
+                                                    path.clone(),
+                                                    path,
+                                                );
+                                            });
+                                        }
+                                    });
+                                if ui
+                                    .add_enabled(
+                                        !view.previous.is_empty(),
+                                        Button::new("Скопировать профили"),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(Action::CopyProfiles);
+                                }
+                            },
+                        );
+                    }
                 }),
                 Tab::Installation => ui.add_enabled_ui(view.enabled, |ui| {
                     field(
@@ -151,6 +191,9 @@ pub(crate) fn window(ctx: &Context, open: &mut bool, view: View<'_>) -> Option<A
                 }
             }
             if *view.tab != Tab::Profiles {
+                if !view.output_target.is_empty() {
+                    ui.label(view.output_target);
+                }
                 output(ui, "Вывод", view.output);
                 output(ui, "Диагностика", view.diagnostics);
                 if view.can_export {
@@ -186,51 +229,12 @@ fn profiles(
         return;
     }
     if let Some(edit) = draft {
-        ui.heading(if edit.profile.id == 0 {
-            "Новый профиль"
-        } else {
-            "Редактирование профиля"
-        });
-        for (title, value) in [
-            ("Имя профиля", &mut edit.profile.name),
-            ("Рабочая папка Liquibase", &mut edit.profile.directory),
-            (
-                "Относительный путь к master.xml",
-                &mut edit.profile.changelog,
-            ),
-            ("Имя пользователя", &mut edit.profile.username),
-            ("Схема Liquibase", &mut edit.profile.schema),
-            ("Путь файла журнала", &mut edit.profile.log_file),
-            ("Уровень логирования", &mut edit.profile.log_level),
-        ] {
-            field(ui, title, value);
-        }
-        let contains_credentials = edit.profile.displayed_url() != edit.profile.url;
-        ui.label("JDBC URL");
-        ui.add(
-            TextEdit::singleline(&mut edit.profile.url)
-                .password(contains_credentials)
-                .desired_width(f32::INFINITY),
-        );
-        ui.label(if edit.profile.id == 0 {
-            "Пароль"
-        } else {
-            "Новый пароль (пустое поле сохраняет прежний)"
-        });
-        ui.add(
-            TextEdit::singleline(&mut *edit.password)
-                .password(true)
-                .desired_width(f32::INFINITY),
-        );
-        ui.checkbox(&mut edit.remember, "Запомнить пароль на этом компьютере");
-        let mut cancel = false;
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Сохранить профиль").clicked() {
-                *action = Some(Action::Save);
-            }
-            cancel = ui.button("Отмена").clicked();
-        });
-        if cancel {
+        let cancelled = ui
+            .push_id(("profile-form", edit.profile.id), |ui| {
+                edit_profile(ui, edit, action)
+            })
+            .inner;
+        if cancelled {
             *draft = None;
         }
     } else {
@@ -256,9 +260,67 @@ fn profiles(
     }
 }
 
+fn edit_profile(ui: &mut Ui, edit: &mut Draft, action: &mut Option<Action>) -> bool {
+    ui.heading(if edit.profile.id == 0 {
+        "Новый профиль"
+    } else {
+        "Редактирование профиля"
+    });
+    for (title, value) in [
+        ("Имя профиля", &mut edit.profile.name),
+        ("Рабочая папка Liquibase", &mut edit.profile.directory),
+        (
+            "Относительный путь к master.xml",
+            &mut edit.profile.changelog,
+        ),
+        ("Имя пользователя", &mut edit.profile.username),
+        ("Схема Liquibase", &mut edit.profile.schema),
+        ("Путь файла журнала", &mut edit.profile.log_file),
+        ("Уровень логирования", &mut edit.profile.log_level),
+    ] {
+        field(ui, title, value);
+    }
+    let contains_credentials = edit.profile.displayed_url() != edit.profile.url;
+    let label = ui.label("JDBC URL");
+    let mut url = TextEdit::singleline(&mut edit.profile.url)
+        .password(contains_credentials)
+        .desired_width(f32::INFINITY)
+        .show(ui);
+    egui::Response::clone(&url.response).labelled_by(label.id);
+    // The URL field can temporarily contain credentials pasted before validation.
+    url.state.clear_undoer();
+    url.state.store(ui.ctx(), url.response.id);
+    if edit.profile.id != 0 {
+        let mut replace = edit.password.is_some();
+        if ui.checkbox(&mut replace, "Изменить пароль").changed() {
+            edit.password = replace.then(Secret::default);
+        }
+    }
+    if let Some(password) = &mut edit.password {
+        let label = ui.label("Пароль");
+        let mut output = TextEdit::singleline(&mut **password)
+            .password(true)
+            .desired_width(f32::INFINITY)
+            .show(ui);
+        egui::Response::clone(&output.response).labelled_by(label.id);
+        // Password mode obscures display but egui still keeps plaintext undo snapshots.
+        output.state.clear_undoer();
+        output.state.store(ui.ctx(), output.response.id);
+        ui.checkbox(&mut edit.remember, "Запомнить пароль на этом компьютере");
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Сохранить профиль").clicked() {
+            *action = Some(Action::Save);
+        }
+        ui.button("Отмена").clicked()
+    })
+    .inner
+}
+
 fn field(ui: &mut Ui, title: &str, value: &mut String) {
-    ui.label(title);
-    ui.add(TextEdit::singleline(value).desired_width(f32::INFINITY));
+    let label = ui.label(title);
+    ui.add(TextEdit::singleline(value).desired_width(f32::INFINITY))
+        .labelled_by(label.id);
 }
 
 fn picker<'a>(
@@ -294,6 +356,18 @@ fn target(ui: &mut Ui, profile: &Profile) {
         "Схема Liquibase — {}",
         or_default(&profile.schema, "по умолчанию")
     ));
+}
+
+pub(crate) fn run_target(operation: Operation, profile: &Profile, filters: &Filters) -> String {
+    format!(
+        "{} · {} · {} · схема {} · метки {} · контексты {}",
+        operation.title(),
+        profile.name,
+        profile.displayed_url(),
+        or_default(&profile.schema, "по умолчанию"),
+        or_default(&filters.labels, "все"),
+        or_default(&filters.contexts, "все")
+    )
 }
 
 fn or_default<'a>(value: &'a str, default: &'a str) -> &'a str {

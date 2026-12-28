@@ -200,3 +200,25 @@ pub(super) fn protect(_: &str) -> Result<Vec<u8>> {
 pub(super) fn unprotect(_: &[u8]) -> Result<Secret> {
     Err("Системное хранилище паролей недоступно.".into())
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dpapi_protects_empty_and_unicode_passwords() {
+        for password in ["", "Секрет 🔒"] {
+            let protected = protect(password).unwrap();
+            assert!(protected.len() > 4);
+            assert_eq!(&*unprotect(&protected).unwrap(), password);
+        }
+    }
+
+    #[test]
+    fn dpapi_rejects_foreign_or_truncated_credentials() {
+        assert!(unprotect(b"LB1Lforeign").is_err());
+        let mut protected = protect("fixture-secret").unwrap();
+        protected.truncate(protected.len() / 2);
+        assert!(unprotect(&protected).is_err());
+    }
+}

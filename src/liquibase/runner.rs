@@ -7,14 +7,15 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    sync::Arc,
+    process::{ChildStderr, Command, ExitStatus, Stdio},
+    sync::{Arc, mpsc},
     thread,
 };
 use tempfile::{NamedTempFile, TempPath};
 
+use super::redaction::sanitize;
+
 const DISPLAY_LIMIT: usize = 512 * 1024;
-const HIDDEN: &str = "[скрыто]";
 
 pub(super) struct Run {
     executable: String,
@@ -70,7 +71,17 @@ impl Run {
 
     fn execute_inner(&self, publish: &(impl Fn(Event) + Sync)) -> Result<RunResult> {
         let executable = find_executable(&self.executable)?;
-        let scratch = tempfile::tempdir().map_err(|e| format!("Рабочие файлы Liquibase — {e}"))?;
+        let mut scratch = tempfile::Builder::new();
+        scratch.prefix("liquibase-editor-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Liquibase owns its intermediate SQL and log until they can be redacted.
+            scratch.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let scratch = scratch
+            .tempdir()
+            .map_err(|e| format!("Рабочие файлы Liquibase — {e}"))?;
         let defaults = scratch.path().join("liquibase.properties");
         let file = File::create(&defaults).map_err(|e| format!("Файл настроек Liquibase — {e}"))?;
         let mut command = isolated_command(&executable, &defaults);
@@ -79,6 +90,7 @@ impl Run {
         let raw_log = scratch.path().join("liquibase.log");
         let raw_sql = scratch.path().join("preview.sql");
         let mut password = "";
+        let mut log_target = None;
         if let Some(connection) = &self.connection {
             let profile = &connection.profile;
             let directory = &connection.directory;
@@ -112,6 +124,7 @@ impl Run {
             if !profile.log_file.is_empty() {
                 let target = directory.join(&profile.log_file);
                 log = Some(open_log(&target)?);
+                log_target = Some(target);
                 command.env("LIQUIBASE_LOG_FILE", &raw_log);
             }
             if self.operation == Operation::Preview {
@@ -122,60 +135,63 @@ impl Run {
             command.arg("--version");
         }
 
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("Запуск Liquibase — {e}"))?;
-        let stdout = child.stdout.take().ok_or("Вывод Liquibase недоступен.")?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or("Диагностика Liquibase недоступна.")?;
-        let (status, stdout, stderr) = thread::scope(|scope| {
-            let stdout = scope.spawn(|| relay(stdout, password, false, publish));
-            let stderr = scope.spawn(|| relay(stderr, password, true, publish));
-            (child.wait(), stdout.join(), stderr.join())
-        });
-        let status = status.map_err(|e| format!("Ожидание Liquibase — {e}"))?;
-        let finish = || -> Result<Option<Arc<TempPath>>> {
-            if let Some(mut log) = log {
-                match File::open(&raw_log) {
-                    Ok(source) => redact_file(source, &mut log, password, |_| {})
-                        .and_then(|_| log.sync_all())
-                        .map_err(|e| format!("Запись журнала Liquibase — {e}"))?,
-                    Err(e) if !status.success() && e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(format!("Чтение журнала Liquibase — {e}")),
+        // The launcher can print file destinations. Only expose paths to cleaned output.
+        let relay_output = |event| {
+            let Event::Output { is_error, mut text } = event else {
+                return;
+            };
+            if let Some(target) = &log_target {
+                text = text.replace(
+                    raw_log.to_string_lossy().as_ref(),
+                    &sanitize(&target.to_string_lossy(), password),
+                );
+            }
+            text = text.replace(
+                raw_sql.to_string_lossy().as_ref(),
+                "предпросмотр в редакторе",
+            );
+            publish(Event::Output { is_error, text });
+        };
+        let (status, stream_errors) = capture(command, password, &relay_output)?;
+        let diagnostic = |message: String| {
+            publish(Event::Output {
+                is_error: true,
+                text: format!("{}\n", sanitize(&message, password)),
+            })
+        };
+        for message in stream_errors {
+            diagnostic(message);
+        }
+        if let Some(mut log) = log {
+            let result = File::open(&raw_log);
+            match result {
+                Ok(source) => {
+                    if let Err(e) =
+                        redact_file(source, &mut log, password, |_| {}).and_then(|_| log.sync_all())
+                    {
+                        diagnostic(format!("Запись журнала Liquibase — {e}"));
+                    }
+                }
+                Err(e) if !status.success() && e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => diagnostic(format!("Чтение журнала Liquibase — {e}")),
+            }
+        }
+        let sql = if self.operation == Operation::Preview && status.success() {
+            match preview(&raw_sql, password, publish) {
+                Ok(sql) => Some(sql),
+                Err(error) => {
+                    diagnostic(error);
+                    None
                 }
             }
-            for stream in [stdout, stderr] {
-                stream
-                    .map_err(|_| "Обработка вывода Liquibase прервана.")?
-                    .map_err(|e| format!("Чтение вывода Liquibase — {e}"))?;
-            }
-            if self.operation != Operation::Preview || !status.success() {
-                return Ok(None);
-            }
-            let source =
-                File::open(raw_sql).map_err(|e| format!("Чтение SQL предпросмотра — {e}"))?;
-            let mut sql = NamedTempFile::new().map_err(|e| format!("Подготовка SQL — {e}"))?;
-            let mut remaining = DISPLAY_LIMIT;
-            redact_file(source, &mut sql, password, |text| {
-                show_chunk(publish, false, text, &mut remaining);
-            })
-            .map_err(|e| format!("Подготовка SQL — {e}"))?;
-            Ok(Some(Arc::new(sql.into_temp_path())))
+        } else {
+            None
         };
-        let message = format!("{} — {}", self.operation.title(), status);
-        match finish() {
-            Ok(sql) => Ok(RunResult {
-                success: status.success(),
-                message,
-                sql,
-            }),
-            Err(e) => Err(format!("{message}. {e}")),
-        }
+        Ok(RunResult {
+            success: status.success(),
+            message: format!("{} — {status}", self.operation.title()),
+            sql,
+        })
     }
 
     fn cli_arguments<'a>(
@@ -194,7 +210,8 @@ impl Run {
                 return Err("Для проверки версии используется отдельная команда.".into());
             }
         };
-        let probe = |name: &str| -> Result<String> {
+        let mut reason = String::new();
+        let mut probe = |name: &str| -> Result<String> {
             // Probe only the installed CLI syntax. The probe has no connection credentials.
             let output = isolated_command(executable, defaults)
                 .current_dir(directory)
@@ -205,6 +222,11 @@ impl Run {
             if output.status.success() {
                 Ok(String::from_utf8_lossy(&output.stdout).into_owned())
             } else {
+                reason = format!(
+                    "{} {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
                 Ok(String::new())
             }
         };
@@ -215,7 +237,7 @@ impl Run {
         }
         if !help.contains("LIQUIBASE_COMMAND_PASSWORD") {
             return Err(format!(
-                "Установленный Liquibase не объявляет поддержку {command} с паролем через окружение. Проверьте версию."
+                "Установленный Liquibase не объявляет поддержку {command} с паролем через окружение. Проверьте версию. {reason}"
             ));
         }
         let mut arguments = vec![command];
@@ -291,7 +313,7 @@ fn find_executable(configured: &str) -> Result<PathBuf> {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("bat"))
         && path
             .to_string_lossy()
-            .contains(['%', '!', '"', '^', '&', '|', '<', '>', '(', ')', '\r', '\n'])
+            .contains(['%', '!', '"', '^', '&', '|', '<', '>', '\r', '\n'])
     {
         return Err(
             "Путь к liquibase.bat содержит символы подстановки командной строки Windows.".into(),
@@ -335,6 +357,17 @@ fn isolated_command(executable: &Path, defaults: &Path) -> Command {
             command.env_remove(name);
         }
     }
+    #[cfg(not(windows))]
+    if let Ok(launcher) = executable.canonicalize()
+        && let Some(home) = launcher
+            .ancestors()
+            .skip(1)
+            .take(2)
+            .find(|dir| dir.join("internal/lib/liquibase-core.jar").is_file())
+    {
+        // Packaged launchers can live in bin/ while the libraries live one level up.
+        command.env("LIQUIBASE_HOME", home);
+    }
     // Rust launches .bat with cmd.exe. Keep data paths out of that command line.
     if cfg!(windows) {
         command.env("LIQUIBASE_DEFAULTS_FILE", defaults);
@@ -358,6 +391,76 @@ fn open_log(path: &Path) -> Result<File> {
         .map_err(|e| format!("Открытие журнала Liquibase — {e}"))
 }
 
+fn capture(
+    mut command: Command,
+    password: &str,
+    publish: &(impl Fn(Event) + Sync),
+) -> Result<(ExitStatus, Vec<String>)> {
+    thread::scope(|scope| {
+        let (send, receive) = mpsc::sync_channel::<ChildStderr>(1);
+        // Arrange both readers before launching any command that can change the database.
+        let stderr = thread::Builder::new()
+            .name("liquibase-stderr".into())
+            .spawn_scoped(scope, move || {
+                receive
+                    .recv()
+                    .map_or(Ok(()), |input| relay(input, password, true, publish))
+            })
+            .map_err(|e| format!("Запуск чтения диагностики Liquibase — {e}"))?;
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Запуск Liquibase — {e}"))?;
+        let mut errors = Vec::new();
+        if child
+            .stderr
+            .take()
+            .is_none_or(|pipe| send.send(pipe).is_err())
+        {
+            errors.push("Диагностика Liquibase недоступна.".into());
+        }
+        drop(send);
+        match child.stdout.take() {
+            Some(pipe) => {
+                if let Err(error) = relay(pipe, password, false, publish) {
+                    errors.push(format!("Чтение вывода Liquibase — {error}"));
+                }
+            }
+            None => errors.push("Вывод Liquibase недоступен.".into()),
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("Ожидание Liquibase — {e}"))?;
+        match stderr.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => errors.push(format!("Чтение диагностики Liquibase — {e}")),
+            Err(_) => errors.push("Чтение диагностики Liquibase прервано.".into()),
+        }
+        Ok((status, errors))
+    })
+}
+
+fn preview(path: &Path, password: &str, publish: &impl Fn(Event)) -> Result<Arc<TempPath>> {
+    let source = File::open(path).map_err(|e| format!("Чтение SQL предпросмотра — {e}"))?;
+    let mut sql = NamedTempFile::new().map_err(|e| format!("Подготовка SQL — {e}"))?;
+    let mut remaining = DISPLAY_LIMIT;
+    let redacted = redact_file(source, &mut sql, password, |text| {
+        show_chunk(publish, false, text, &mut remaining);
+    })
+    .map_err(|e| format!("Подготовка SQL — {e}"))?;
+    if redacted {
+        let note = "В SQL-предпросмотре скрыты фрагменты с реквизитами. Проверьте файл перед использованием.";
+        writeln!(sql, "\n-- {note}").map_err(|e| format!("Подготовка SQL — {e}"))?;
+        publish(Event::Output {
+            is_error: true,
+            text: format!("{note}\n"),
+        });
+    }
+    Ok(Arc::new(sql.into_temp_path()))
+}
+
 fn relay(
     input: impl io::Read,
     password: &str,
@@ -368,6 +471,7 @@ fn relay(
     redact_file(input, &mut io::sink(), password, |text| {
         show_chunk(publish, is_error, text, &mut remaining);
     })
+    .map(|_| ())
 }
 
 fn redact_file(
@@ -375,16 +479,19 @@ fn redact_file(
     output: &mut impl Write,
     password: &str,
     mut display: impl FnMut(String),
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let mut reader = BufReader::new(input);
     let mut line = Vec::new();
+    let mut changed = false;
     while reader.read_until(b'\n', &mut line)? != 0 {
-        let text = sanitize(&String::from_utf8_lossy(&line), password);
+        let original = String::from_utf8_lossy(&line);
+        let text = sanitize(&original, password);
+        changed |= text != original;
         output.write_all(text.as_bytes())?;
         display(text);
         line.clear();
     }
-    Ok(())
+    Ok(changed)
 }
 
 fn show_chunk(publish: &impl Fn(Event), is_error: bool, mut text: String, remaining: &mut usize) {
@@ -399,51 +506,4 @@ fn show_chunk(publish: &impl Fn(Event), is_error: bool, mut text: String, remain
         text.push_str("\n[Вывод ограничен]\n");
     }
     publish(Event::Output { is_error, text });
-}
-
-fn sanitize(text: &str, password: &str) -> String {
-    let mut text = masked_url(text);
-    if !password.is_empty() {
-        text = text.replace(password, HIDDEN);
-    }
-    text
-}
-
-pub(super) fn masked_url(text: &str) -> String {
-    let mut result = String::new();
-    let mut tail = text;
-    while let Some(start) = tail.to_ascii_lowercase().find("jdbc:") {
-        result.push_str(&tail[..start]);
-        tail = &tail[start..];
-        let end = tail
-            .find(['\n', '\r', '\t', '\'', '"', '<', '>'])
-            .unwrap_or(tail.len());
-        let candidate = &tail[..end];
-        let lower = candidate.to_ascii_lowercase();
-        let credential_parameter = lower.split(['?', '&', ';']).skip(1).any(|part| {
-            part.split_once('=').is_some_and(|(key, _)| {
-                let key = key.trim();
-                key.contains("password")
-                    || key.contains("token")
-                    || matches!(key, "pwd" | "user" | "username" | "user id")
-            })
-        });
-        let userinfo = candidate.split_once("://").is_some_and(|(_, rest)| {
-            rest.split(['/', '?', ';', ' '])
-                .next()
-                .is_some_and(|authority| authority.contains('@'))
-        });
-        let oracle_login = lower.strip_prefix("jdbc:oracle:thin:").is_some_and(|rest| {
-            rest.split_once('@')
-                .is_some_and(|(login, _)| !login.is_empty())
-        });
-        result.push_str(if credential_parameter || userinfo || oracle_login {
-            HIDDEN
-        } else {
-            candidate
-        });
-        tail = &tail[end..];
-    }
-    result.push_str(tail);
-    result
 }

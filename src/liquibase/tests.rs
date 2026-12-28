@@ -28,7 +28,8 @@ fi
 defaults=${1#--defaults-file=}
 grep -Fx 'changelog-file=./grom/master.xml' "$defaults" >/dev/null
 ! grep -F fixture-secret "$defaults"
-printf '%s\n' 'select 7;' >"$LIQUIBASE_OUTPUT_FILE"
+printf '%s\n' 'select 7;' '-- jdbc:mysql://address=(host=db)(user=alice)(password=url-secret)/app' '-- fixture-secret' >"$LIQUIBASE_OUTPUT_FILE"
+test "$(stat -c '%a' "$(dirname "$defaults")")" = 700
 printf '%s\n' 'diagnostic fixture-secret' >&2
 "#,
     )
@@ -48,7 +49,7 @@ printf '%s\n' 'diagnostic fixture-secret' >&2
         Request::Save {
             master: master.clone(),
             profile,
-            password: Secret::new("fixture-secret".into()),
+            password: Some(Secret::new("fixture-secret".into())),
             remember: false,
         },
         publish.clone(),
@@ -91,8 +92,11 @@ printf '%s\n' 'diagnostic fixture-secret' >&2
             _ => panic!("unexpected event"),
         }
     };
-    assert_eq!(stdout, "select 7;\n");
-    assert_eq!(stderr, "diagnostic [скрыто]\n");
+    let cleaned = "select 7;\n-- [скрыто]\n-- [скрыто]\n";
+    assert_eq!(stdout, cleaned);
+    assert!(stderr.starts_with("diagnostic [скрыто]\n"));
+    assert!(stderr.contains("В SQL-предпросмотре скрыты"));
+    assert!(!stderr.contains("fixture-secret"));
     let target = root.join("preview.sql");
     let (tx, rx) = mpsc::channel();
     let publish = move |event| tx.send(event).unwrap();
@@ -105,7 +109,11 @@ printf '%s\n' 'diagnostic fixture-secret' >&2
         publish.clone(),
     );
     assert!(matches!(rx.recv().unwrap(), Event::Exported));
-    assert_eq!(fs::read_to_string(&target).unwrap(), "select 7;\n");
+    let exported = fs::read_to_string(&target).unwrap();
+    assert!(exported.starts_with(cleaned));
+    assert!(exported.contains("-- В SQL-предпросмотре скрыты"));
+    assert!(!exported.contains("url-secret"));
+    assert!(!exported.contains("fixture-secret"));
     service.handle(
         &mut db,
         Request::Export {
@@ -115,7 +123,7 @@ printf '%s\n' 'diagnostic fixture-secret' >&2
         publish,
     );
     assert!(matches!(rx.recv().unwrap(), Event::Failed(_)));
-    assert_eq!(fs::read_to_string(target).unwrap(), "select 7;\n");
+    assert_eq!(fs::read_to_string(target).unwrap(), exported);
 }
 
 #[test]
@@ -202,9 +210,15 @@ fn imports_and_reopens_profiles_across_projects_and_recovers_unavailable_passwor
             };
             profile
         };
-    let mut tk = saved(&mut service, &mut db, &first, profile.clone(), password);
+    let mut tk = saved(
+        &mut service,
+        &mut db,
+        &first,
+        profile.clone(),
+        Some(password),
+    );
     tk.name = "Тестовый контур".into();
-    tk = saved(&mut service, &mut db, &first, tk, Secret::default());
+    tk = saved(&mut service, &mut db, &first, tk, None);
     let prod = Profile {
         name: "Прод".into(),
         ..profile
@@ -214,7 +228,7 @@ fn imports_and_reopens_profiles_across_projects_and_recovers_unavailable_passwor
         &mut db,
         &first,
         prod.clone(),
-        Secret::default(),
+        Some(Secret::default()),
     );
     saved(
         &mut service,
@@ -226,7 +240,7 @@ fn imports_and_reopens_profiles_across_projects_and_recovers_unavailable_passwor
             username: prod.username,
             ..Profile::for_project(&second)
         },
-        Secret::default(),
+        Some(Secret::default()),
     );
     assert!(
         !fs::read(&db_path)
@@ -284,7 +298,43 @@ fn imports_and_reopens_profiles_across_projects_and_recovers_unavailable_passwor
         &mut db,
         &first,
         tk,
-        Secret::new("новый-секрет".into()),
+        Some(Secret::new("новый-секрет".into())),
+    );
+    let moved = root.join("moved/first/master.xml");
+    fs::create_dir_all(moved.parent().unwrap()).unwrap();
+    fs::copy(&first, &moved).unwrap();
+    service.handle(&mut db, Request::Load(Some(moved.clone())), publish.clone());
+    assert!(
+        matches!(rx.recv().unwrap(), Event::Loaded { profiles, previous_projects, .. }
+        if profiles.is_empty() && previous_projects.contains(&first.to_string_lossy().into_owned()))
+    );
+    service.handle(
+        &mut db,
+        Request::CopyProfiles {
+            previous: first.to_string_lossy().into_owned(),
+            master: moved.clone(),
+        },
+        publish.clone(),
+    );
+    let Event::Copied(profiles) = rx.recv().unwrap() else {
+        panic!("expected copied profiles")
+    };
+    assert_eq!(profiles.len(), 2);
+    assert_eq!(profiles[0].changelog, "./first/master.xml");
+    assert_eq!(profiles[0].directory, root.join("moved").to_string_lossy());
+    assert_eq!(profiles[0].url, "jdbc:postgresql://fixture/test");
+    service.handle(
+        &mut db,
+        Request::Run {
+            master: moved,
+            profile_id: profiles[0].id,
+            operation: Operation::Validate,
+            filters: Filters::default(),
+        },
+        publish,
+    );
+    assert!(
+        matches!(rx.recv().unwrap(), Event::Finished(result) if result.message.contains("пароль в профиле"))
     );
 }
 
@@ -307,6 +357,7 @@ fn runs_fixed_cli_commands_in_isolation_and_rejects_concurrent_runs() {
             .env("LIQUIBASE_COMMAND_CHANGELOG_FILE", "wrong.xml")
             .env("LIQUIBASE_DEFAULTS_FILE", "wrong.properties")
             .env("JAVA_OPTS", "-Dliquibase.command.url=wrong")
+            .env("LIQUIBASE_HOME", directory.path().join("wrong-installation"))
             .output().unwrap();
         assert!(
             output.status.success(),
@@ -355,6 +406,7 @@ status)
     ;;
 update)
     echo applied
+    if [ -f skip-log ]; then exit 0; fi
     ;;
 *) exit 9 ;;
 esac
@@ -375,16 +427,27 @@ printf '%s\n' 'jdbc:postgresql://fixture/test?password=other-secret; fixture-sec
     profile.username = "tester".into();
     profile.schema = "fixture_schema".into();
     profile.log_file = "fixture.log".into();
-    let save = |profile| Request::Save {
+    let save = |profile, remember| Request::Save {
         master: master.clone(),
         profile,
-        password: Secret::new("fixture-secret".into()),
-        remember: false,
+        password: Some(Secret::new("fixture-secret".into())),
+        remember,
     };
-    service.handle(&mut db, save(profile), publish.clone());
-    let Event::Saved { profile, .. } = recv() else {
-        panic!("expected saved profile")
+    service.handle(&mut db, save(profile, true), publish.clone());
+    let Event::Saved {
+        profile,
+        warning: None,
+    } = recv()
+    else {
+        panic!("expected saved profile with OS-protected password")
     };
+    let database = root.join("settings.db");
+    drop(db);
+    let raw = fs::read(&database).unwrap();
+    assert!(raw.windows(4).any(|v| v == b"LB1L"));
+    assert!(!raw.windows(14).any(|v| v == b"fixture-secret"));
+    let mut db = Storage::open(&database).unwrap();
+    let mut service = Service::default();
     let request = |operation| Request::Run {
         master: master.clone(),
         profile_id: profile.id,
@@ -429,12 +492,36 @@ printf '%s\n' 'jdbc:postgresql://fixture/test?password=other-secret; fixture-sec
     assert!(log.contains("[скрыто]"));
     assert!(!log.contains("secret"), "{log}");
 
+    fs::write(root.join("skip-log"), "").unwrap();
+    service.handle(&mut db, request(Operation::Update), publish.clone());
+    let mut logged_error = false;
+    loop {
+        match recv() {
+            Event::Output {
+                is_error: true,
+                text,
+            } => logged_error |= text.contains("Чтение журнала Liquibase"),
+            Event::Output { .. } => {}
+            Event::Finished(result) => {
+                assert!(result.success, "{}", result.message);
+                break;
+            }
+            _ => panic!("expected update outcome"),
+        }
+    }
+    assert!(logged_error);
+
     service.handle(
         &mut db,
         Request::SetExecutable(root.join("missing").to_string_lossy().into_owned()),
         publish.clone(),
     );
     assert!(matches!(recv(), Event::ExecutableSaved(_)));
-    service.handle(&mut db, request(Operation::Update), publish);
+    service.handle(&mut db, request(Operation::Update), publish.clone());
     finished(false, "недоступен");
+    service.handle(&mut db, save(profile.clone(), false), publish.clone());
+    assert!(matches!(recv(), Event::Saved { .. }));
+    let mut restarted = Service::default();
+    restarted.handle(&mut db, request(Operation::Status), publish);
+    finished(false, "пароль в профиле");
 }

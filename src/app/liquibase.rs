@@ -16,6 +16,8 @@ pub(super) struct Commands {
     tab: Option<Tab>,
     master: Option<PathBuf>,
     profiles: Vec<Profile>,
+    previous_projects: Vec<String>,
+    previous: String,
     selected: Option<i64>,
     executable: String,
     draft: Option<Draft>,
@@ -26,6 +28,7 @@ pub(super) struct Commands {
     confirmation: Option<Update>,
     close_requested: Option<Operation>,
     output: String,
+    output_target: String,
     diagnostics: String,
     sql: Option<Arc<TempPath>>,
     feedback: String,
@@ -50,6 +53,9 @@ impl Commands {
         self.master = master.map(Path::to_owned);
         self.profiles.clear();
         self.selected = None;
+        self.previous_projects.clear();
+        self.previous.clear();
+        self.clear_output();
         self.draft = None;
         self.filters = Filters::default();
         Some(self.submit(Request::Load(self.master.clone())))
@@ -113,15 +119,23 @@ impl Commands {
             Event::Loaded {
                 profiles,
                 executable,
+                previous_projects,
             } => {
                 self.profiles = profiles;
                 self.selected = self.profiles.first().map(|profile| profile.id);
                 self.executable = executable;
+                self.previous_projects = previous_projects;
+            }
+            Event::Copied(profiles) => {
+                self.profiles = profiles;
+                self.selected = self.profiles.first().map(|profile| profile.id);
+                self.feedback =
+                    "Профили скопированы. Укажите пароли для нового пути проекта.".into();
             }
             Event::Imported { profile, password } => {
                 self.draft = Some(Draft {
                     profile,
-                    password,
+                    password: Some(password),
                     remember: false,
                 });
                 self.import_path.clear();
@@ -170,6 +184,8 @@ impl Commands {
                     tab,
                     has_project: self.master.is_some(),
                     profiles: &self.profiles,
+                    previous_projects: &self.previous_projects,
+                    previous: &mut self.previous,
                     selected: &mut self.selected,
                     draft: &mut self.draft,
                     executable: &mut self.executable,
@@ -182,6 +198,7 @@ impl Commands {
                     },
                     enabled: self.pending.is_none(),
                     output: &self.output,
+                    output_target: &self.output_target,
                     diagnostics: &self.diagnostics,
                     can_export: self.sql.is_some(),
                     feedback: &self.feedback,
@@ -222,7 +239,7 @@ impl Commands {
             Action::New => {
                 self.draft = self.master.as_deref().map(|master| Draft {
                     profile: Profile::for_project(master),
-                    password: Secret::default(),
+                    password: Some(Secret::default()),
                     remember: false,
                 });
                 return None;
@@ -234,7 +251,7 @@ impl Commands {
                     .find(|profile| Some(profile.id) == self.selected)
                     .map(|profile| Draft {
                         profile: profile.clone(),
-                        password: Secret::default(),
+                        password: None,
                         remember: false,
                     });
                 return None;
@@ -242,6 +259,10 @@ impl Commands {
             Action::Import => Request::Import {
                 master: self.master.clone()?,
                 path: PathBuf::from(self.import_path.trim()),
+            },
+            Action::CopyProfiles => Request::CopyProfiles {
+                previous: self.previous.clone(),
+                master: self.master.clone()?,
             },
             Action::Save => {
                 let draft = self.draft.as_ref()?;
@@ -304,11 +325,29 @@ impl Commands {
             _ => Pending::Settings,
         });
         if matches!(self.pending, Some(Pending::Run(_))) {
-            self.diagnostics.clear();
-            self.output.clear();
-            self.sql = None;
+            self.clear_output();
+        }
+        if let Request::Run {
+            operation,
+            profile_id,
+            filters,
+            ..
+        } = &request
+            && let Some(profile) = self
+                .profiles
+                .iter()
+                .find(|profile| profile.id == *profile_id)
+        {
+            self.output_target = liquibase::run_target(*operation, profile, filters);
         }
         request
+    }
+
+    fn clear_output(&mut self) {
+        self.output_target.clear();
+        self.diagnostics.clear();
+        self.output.clear();
+        self.sql = None;
     }
 }
 
@@ -371,7 +410,7 @@ mod tests {
                     name: "Тест".into(),
                     ..Profile::default()
                 },
-                password: Secret::new("fixture-secret".into()),
+                password: Some(Secret::new("fixture-secret".into())),
                 remember: true,
             }),
             ..Commands::default()
@@ -389,7 +428,7 @@ mod tests {
         else {
             panic!("expected repeatable save");
         };
-        assert_eq!(password.as_str(), "fixture-secret");
+        assert_eq!(password.unwrap().as_str(), "fixture-secret");
         assert!(remember);
     }
 }

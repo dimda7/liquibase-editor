@@ -1,8 +1,9 @@
 //! Liquibase profiles and requests served by the editor's background worker.
 
 mod credentials;
+mod redaction;
 mod runner;
-#[cfg(all(test, unix))]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;
 
 use crate::{project::Result, storage::Storage};
@@ -54,7 +55,7 @@ impl Profile {
         }
     }
 
-    fn check(&self, master: &Path) -> Result<PathBuf> {
+    fn check_fields(&self) -> Result<()> {
         if self.name.trim().is_empty()
             || self.url.trim().is_empty()
             || self.username.trim().is_empty()
@@ -67,17 +68,26 @@ impl Profile {
         {
             return Err("Укажите корректный JDBC URL.".into());
         }
-        if runner::masked_url(&self.url) != self.url {
+        if redaction::masked_url(&self.url) != self.url {
             return Err("Вынесите реквизиты из JDBC URL в отдельные поля подключения.".into());
         }
+        Ok(())
+    }
+
+    fn check(&self, master: &Path) -> Result<PathBuf> {
+        self.check_fields()?;
         let directory = Path::new(&self.directory)
             .canonicalize()
             .map_err(|e| format!("Рабочая папка Liquibase — {e}"))?;
         let changelog = Path::new(&self.changelog);
-        if !directory.is_dir()
-            || changelog.is_absolute()
-            || directory.join(changelog).canonicalize().as_deref().ok() != Some(master)
-        {
+        if !directory.is_dir() || changelog.is_absolute() {
+            return Err("Укажите рабочую папку и относительный путь к master.xml.".into());
+        }
+        let resolved = directory
+            .join(changelog)
+            .canonicalize()
+            .map_err(|e| format!("Открытие changelog профиля — {e}"))?;
+        if resolved != master {
             return Err(
                 "Путь changelog относительно рабочей папки должен вести к открытому master.xml."
                     .into(),
@@ -87,7 +97,7 @@ impl Profile {
     }
 
     pub fn displayed_url(&self) -> String {
-        runner::masked_url(&self.url)
+        redaction::masked_url(&self.url)
     }
 }
 
@@ -128,10 +138,14 @@ pub(crate) enum Request {
         path: PathBuf,
         master: PathBuf,
     },
+    CopyProfiles {
+        previous: String,
+        master: PathBuf,
+    },
     Save {
         master: PathBuf,
         profile: Profile,
-        password: Secret,
+        password: Option<Secret>,
         remember: bool,
     },
     SetExecutable(String),
@@ -158,7 +172,9 @@ pub(crate) enum Event {
     Loaded {
         profiles: Vec<Profile>,
         executable: String,
+        previous_projects: Vec<String>,
     },
+    Copied(Vec<Profile>),
     Imported {
         profile: Profile,
         password: Secret,
@@ -228,10 +244,35 @@ impl Service {
                     .as_deref()
                     .map_or_else(|| Ok(Vec::new()), |master| db.liquibase_profiles(master))?,
                 executable: db.liquibase_executable()?,
+                previous_projects: db.liquibase_project_paths(master.as_deref())?,
             }),
             Request::Import { path, master } => {
                 let (profile, password) = import(&path, &master)?;
                 Ok(Event::Imported { profile, password })
+            }
+            Request::CopyProfiles { previous, master } => {
+                let mut profiles = db.liquibase_profiles(Path::new(&previous))?;
+                if profiles.is_empty() || master.to_string_lossy() == previous {
+                    return Err("Выберите прежний проект с профилями подключения.".into());
+                }
+                for profile in &mut profiles {
+                    #[cfg(not(windows))]
+                    {
+                        profile.changelog = profile.changelog.replace('\\', "/");
+                        profile.log_file = profile.log_file.replace('\\', "/");
+                    }
+                    let directory =
+                        directory_for(&master, &profile.changelog, None).ok_or_else(|| {
+                            format!(
+                                "Путь changelog профиля «{}» не ведёт к открытому master.xml.",
+                                profile.name
+                            )
+                        })?;
+                    profile.directory = path_text(directory);
+                    profile.check(&master)?;
+                }
+                db.copy_liquibase_profiles(&master, &profiles)?;
+                Ok(Event::Copied(db.liquibase_profiles(&master)?))
             }
             Request::Save {
                 master,
@@ -241,27 +282,24 @@ impl Service {
             } => {
                 profile.name = profile.name.trim().into();
                 profile.directory = path_text(&profile.check(&master)?);
-                if password.chars().any(char::is_control) {
-                    return Err("Пароль не должен содержать управляющие символы.".into());
-                }
-                let replace_password = profile.id == 0 || !password.is_empty();
-                let (credential, warning) = if !replace_password {
-                    (None, None)
-                } else if remember {
-                    match credentials::protect(&password) {
-                        Ok(bytes) => (Some(bytes), None),
+                let (credential, warning) = match &password {
+                    None => (None, None),
+                    Some(password) if password.chars().any(char::is_control) => {
+                        return Err("Пароль не должен содержать управляющие символы.".into());
+                    }
+                    Some(password) if remember => match credentials::protect(password) {
+                        Ok(bytes) => (Some(Some(bytes)), None),
                         Err(error) => (
-                            None,
+                            Some(None),
                             Some(format!(
                                 "Профиль сохранён. Пароль доступен только на сеанс. {error}"
                             )),
                         ),
-                    }
-                } else {
-                    (None, None)
+                    },
+                    Some(_) => (Some(None), None),
                 };
                 profile.id = db.save_liquibase_profile(&master, &profile, credential)?;
-                if replace_password {
+                if let Some(password) = password {
                     self.passwords.insert(profile.id, password);
                 }
                 Ok(Event::Saved { profile, warning })
@@ -351,6 +389,18 @@ impl Service {
     }
 }
 
+fn directory_for<'a>(
+    master: &'a Path,
+    relative: &str,
+    extra: Option<&'a Path>,
+) -> Option<&'a Path> {
+    master
+        .ancestors()
+        .skip(1)
+        .chain(extra)
+        .find(|root| root.join(relative).canonicalize().as_deref().ok() == Some(master))
+}
+
 fn import(path: &Path, master: &Path) -> Result<(Profile, Secret)> {
     let source =
         zeroize::Zeroizing::new(fs::read(path).map_err(|e| format!("Чтение .properties — {e}"))?);
@@ -383,17 +433,13 @@ fn import(path: &Path, master: &Path) -> Result<(Profile, Secret)> {
         if Path::new(&value).is_absolute() {
             return Err("Для импорта укажите относительный путь changelog в .properties.".into());
         }
-        if let Some(root) = master
-            .ancestors()
-            .skip(1)
-            .find(|root| root.join(&value).canonicalize().as_deref().ok() == Some(master))
-        {
+        if let Some(root) = directory_for(master, &value, path.parent()) {
             profile.directory = path_text(root);
         }
         profile.changelog = value;
     }
     profile.url = get(&["url", "liquibase.command.url"]).unwrap_or_default();
-    if runner::masked_url(&profile.url) != profile.url {
+    if redaction::masked_url(&profile.url) != profile.url {
         return Err("Вынесите реквизиты из JDBC URL в отдельные поля файла .properties.".into());
     }
     profile.username = get(&["username", "liquibase.command.username"]).unwrap_or_default();
