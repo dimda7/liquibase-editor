@@ -40,7 +40,7 @@ pub(crate) struct View {
     pub search: String,
     pub focus_search: bool,
     pub all: bool,
-    pub fresh: bool,
+    include_used: bool,
     pub settings: bool,
     pub sql_path: String,
     sql_text: String,
@@ -323,7 +323,9 @@ impl View {
             response.request_focus();
             self.focus_search = false
         }
-        ui.checkbox(&mut self.fresh, "Только новые");
+        let mut only_new = !self.include_used;
+        ui.checkbox(&mut only_new, "Только новые");
+        self.include_used = !only_new;
         let filter = self.search.to_lowercase();
         let folder = version.rsplit_once('/').map_or("", |(dir, _)| dir);
         let mut rows = Vec::new();
@@ -339,7 +341,7 @@ impl View {
             if !used {
                 new += 1
             }
-            if (self.fresh && used) || !path.to_lowercase().contains(&filter) {
+            if (only_new && used) || !path.to_lowercase().contains(&filter) {
                 continue;
             }
             let mut hidden = false;
