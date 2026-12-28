@@ -2,6 +2,7 @@
 use crate::{
     changelog::Form,
     filesystem::{self, EntryKind},
+    liquibase,
     project::{Project, Result, is_master, read},
     storage::{Catalog, Preferences, Storage},
 };
@@ -29,6 +30,7 @@ pub(crate) enum Job {
     Apply(Arc<Project>, String, Box<Form>, bool),
     Undo(Arc<Project>, String),
     List(String, usize, String, String),
+    Liquibase(Box<liquibase::Request>),
     Stop,
 }
 pub(crate) enum Reply {
@@ -40,6 +42,7 @@ pub(crate) enum Reply {
     Confirm(Vec<String>),
     Saved(SaveMode, Result<()>),
     Failed(String),
+    Liquibase(liquibase::Event),
     Stopped,
 }
 
@@ -49,7 +52,7 @@ pub(crate) fn start(ctx: egui::Context) -> Result<(mpsc::Sender<Job>, mpsc::Rece
     thread::Builder::new()
         .name("editor-storage".into())
         .spawn(move || {
-            let publish = |reply| {
+            let publish = move |reply| {
                 let ok = responses.send(reply).is_ok();
                 ctx.request_repaint();
                 ok
@@ -71,10 +74,18 @@ pub(crate) fn start(ctx: egui::Context) -> Result<(mpsc::Sender<Job>, mpsc::Rece
                     return;
                 }
             };
+            let mut liquibase = liquibase::Service::default();
             while let Ok(job) = requests.recv() {
                 if matches!(job, Job::Stop) {
                     publish(Reply::Stopped);
                     break;
+                }
+                if let Job::Liquibase(request) = job {
+                    let publish = publish.clone();
+                    liquibase.handle(&mut db, *request, move |event| {
+                        publish(Reply::Liquibase(event));
+                    });
+                    continue;
                 }
                 if !publish(process(&mut db, job).unwrap_or_else(Reply::Failed)) {
                     break;
@@ -185,7 +196,7 @@ fn process(db: &mut Storage, job: Job) -> Result<Reply> {
                 "Всё сохранено. Добавление отменено.".into(),
             )
         }
-        Job::Stop => unreachable!("stop handled by receiver"),
+        Job::Stop | Job::Liquibase(_) => unreachable!("job is handled by receiver"),
     };
     let catalog = db.catalog(&project.key())?;
     Ok(Reply::Loaded(project, version, form, catalog, message))

@@ -1,6 +1,7 @@
 //! Portable SQLite settings, drafts, history and guarded XML replacement.
 use crate::{
     changelog::Form,
+    liquibase::Profile,
     project::{Project, Result},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -70,9 +71,105 @@ impl Storage {
         CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, project TEXT, date TEXT DEFAULT (datetime('now','localtime')), message TEXT);
         CREATE TABLE IF NOT EXISTS backups(id INTEGER PRIMARY KEY, project TEXT, version TEXT, date TEXT DEFAULT (datetime('now','localtime')), original BLOB, written BLOB, action TEXT, pending INTEGER);
         CREATE UNIQUE INDEX IF NOT EXISTS one_pending_write ON backups(project) WHERE pending=1;
+        CREATE TABLE IF NOT EXISTS liquibase_profiles(
+            id INTEGER PRIMARY KEY, project TEXT NOT NULL, name TEXT NOT NULL,
+            data TEXT NOT NULL, credential BLOB, UNIQUE(project, name)
+        );
+        CREATE TABLE IF NOT EXISTS liquibase_settings(id INTEGER PRIMARY KEY, executable TEXT NOT NULL);
+        INSERT OR IGNORE INTO schema_version VALUES(2);
         COMMIT;").map_err(|cause| open_error(path, cause))?;
         Ok(Self(db))
     }
+    pub fn liquibase_profiles(&self, master: &Path) -> Result<Vec<Profile>> {
+        let mut statement = self
+            .0
+            .prepare("SELECT id, data FROM liquibase_profiles WHERE project=? ORDER BY name")
+            .map_err(error)?;
+        let rows = statement
+            .query_map([master.to_string_lossy()], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(error)?;
+        rows.map(|row| {
+            let (id, data) = row.map_err(error)?;
+            let mut profile: Profile = decode(&data)?;
+            profile.id = id;
+            Ok(profile)
+        })
+        .collect()
+    }
+
+    pub fn liquibase_profile(&self, master: &Path, id: i64) -> Result<(Profile, Option<Vec<u8>>)> {
+        let (data, credential): (String, _) = self
+            .0
+            .query_row(
+                "SELECT data, credential FROM liquibase_profiles WHERE project=? AND id=?",
+                params![master.to_string_lossy(), id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(error)?
+            .ok_or("Профиль не найден в открытом проекте.")?;
+        let mut profile: Profile = decode(&data)?;
+        profile.id = id;
+        Ok((profile, credential))
+    }
+
+    pub fn save_liquibase_profile(
+        &self,
+        master: &Path,
+        profile: &Profile,
+        credential: Option<Vec<u8>>,
+    ) -> Result<i64> {
+        let data = encode(profile)?;
+        let project = master.to_string_lossy();
+        if profile.id == 0 {
+            self.0
+                .query_row(
+                    "INSERT INTO liquibase_profiles(project, name, data, credential)
+                 VALUES(?, ?, ?, ?) RETURNING id",
+                    params![project, profile.name, data, credential],
+                    |row| row.get(0),
+                )
+                .map_err(error)
+        } else {
+            self.0
+                .query_row(
+                    "UPDATE liquibase_profiles SET name=?1, data=?2,
+                    credential=coalesce(?3, credential)
+                 WHERE project=?4 AND id=?5 RETURNING id",
+                    params![profile.name, data, credential, project, profile.id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(error)?
+                .ok_or_else(|| "Профиль не найден в открытом проекте.".into())
+        }
+    }
+
+    pub fn liquibase_executable(&self) -> Result<String> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT executable FROM liquibase_settings WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(error)?
+            .unwrap_or_default())
+    }
+
+    pub fn set_liquibase_executable(&self, value: &str) -> Result<()> {
+        self.0
+            .execute(
+                "INSERT OR REPLACE INTO liquibase_settings VALUES(1,?)",
+                [value],
+            )
+            .map_err(error)?;
+        Ok(())
+    }
+
     pub fn preferences(&self) -> Result<Preferences> {
         let data: Option<String> = self
             .0
