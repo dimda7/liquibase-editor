@@ -186,8 +186,9 @@ impl Form {
         {
             return Err("Заполните автора, префикс задачи и контекст".into());
         }
-        if self.number.is_empty() || !self.number.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("Введите номер задачи цифрами".into());
+        let code = self.number.trim();
+        if code.is_empty() || !code.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+            return Err("Код задачи должен содержать только буквы, цифры и подчёркивания".into());
         }
         if self.items.is_empty() {
             return Err("Отметьте хотя бы один SQL-файл".into());
@@ -402,6 +403,29 @@ pub(crate) fn append(source: &str, xml: &str, indent: &str) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_unicode_letters_digits_and_underscores_in_task_codes() {
+        let mut form = Form {
+            author: "Tester".into(),
+            items: vec![Item {
+                path: "view.sql".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for code in ["6500", "test", "Тест42", "版本٢", "my_test"] {
+            form.number = code.into();
+            assert!(form.validate().is_ok());
+            let xml = form.generate("version.xml", &BTreeSet::new(), "    ");
+            assert_eq!(parse_fragment(&xml).unwrap()[0].id, format!("GROM-{code}"));
+        }
+
+        for invalid in ["", "два слова", "test/2", "🧪"] {
+            form.number = invalid.into();
+            assert!(form.validate().is_err());
+        }
+    }
 
     #[test]
     fn continues_task_numbering_and_escapes_text() {

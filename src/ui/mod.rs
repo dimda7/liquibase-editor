@@ -7,13 +7,16 @@ pub(crate) mod theme;
 mod xml;
 use crate::{
     changelog::{Form, Item},
-    project::Project,
+    project::{Project, is_master},
     storage::{Catalog, Preferences},
 };
 use eframe::egui::{self, Button, ComboBox, Panel, RichText, ScrollArea, TextEdit, Ui};
 use parameters::{field, flags};
 pub(crate) use path::display_path;
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 #[derive(Default, PartialEq)]
 enum Tab {
@@ -37,7 +40,7 @@ pub(crate) struct View {
     pub search: String,
     pub focus_search: bool,
     pub all: bool,
-    pub fresh: bool,
+    include_used: bool,
     pub settings: bool,
     pub sql_path: String,
     sql_text: String,
@@ -54,6 +57,8 @@ pub(crate) struct View {
 
 pub(crate) enum Action {
     Open(PathBuf),
+    CloseProject,
+    SaveProject,
     Browse(Option<String>),
     Version(String),
     Refresh,
@@ -65,7 +70,32 @@ pub(crate) enum Action {
     Manual,
 }
 
+pub(crate) struct Feedback<'a> {
+    pub error: &'a str,
+    pub message: &'a str,
+    pub autosave_error: &'a str,
+}
+
+impl Feedback<'_> {
+    pub fn show(&self, ui: &mut Ui) {
+        let error_color = ui.visuals().error_fg_color;
+        if !self.error.is_empty() {
+            ui.colored_label(error_color, self.error);
+        } else if !self.message.is_empty() {
+            ui.label(self.message);
+        }
+        if !self.autosave_error.is_empty() {
+            ui.colored_label(error_color, self.autosave_error);
+        }
+    }
+}
+
 impl View {
+    pub fn clear_catalog_input(&mut self) {
+        self.old.clear();
+        self.value.clear();
+    }
+
     pub fn header(
         &mut self,
         ui: &mut Ui,
@@ -103,16 +133,29 @@ impl View {
                 }
             }
             if ui
-                .button("Открыть…")
+                .button("Открыть проект")
                 .on_hover_text("Выбрать master.xml  Ctrl+O")
                 .clicked()
             {
                 action = Some(Action::Browse(None))
             }
+            if ui
+                .add_enabled(project.is_some(), Button::new("Сохранить проект"))
+                .on_hover_text("Сохранить черновик  Ctrl+S")
+                .clicked()
+            {
+                action = Some(Action::SaveProject);
+            }
+            if ui
+                .add_enabled(project.is_some(), Button::new("Закрыть проект"))
+                .clicked()
+            {
+                action = Some(Action::CloseProject);
+            }
             ComboBox::from_id_salt("recent")
                 .selected_text("Недавние")
                 .show_ui(ui, |ui| {
-                    for path in &catalog.projects {
+                    for path in catalog.projects.iter().filter(|p| is_master(Path::new(p))) {
                         if ui
                             .button(display_path(std::path::Path::new(path)).as_ref())
                             .clicked()
@@ -190,13 +233,16 @@ impl View {
                                         .desired_width(f32::INFINITY),
                                 );
                                 ui.horizontal_wrapped(|ui| {
-                                    let has_address = !self.address.trim().is_empty();
-                                    if theme::primary(ui, has_address, "Открыть").clicked()
+                                    if theme::primary(ui, true, "Открыть проект").clicked()
                                         || response.lost_focus()
                                             && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                                            && has_address
                                     {
-                                        action = Some(Action::Open(self.address.trim().into()));
+                                        let path = self.address.trim();
+                                        action = Some(if path.is_empty() {
+                                            Action::Browse(None)
+                                        } else {
+                                            Action::Open(path.into())
+                                        });
                                     }
                                     if ui.button("Выбрать файл…").clicked() {
                                         action = Some(Action::Browse(None));
@@ -223,7 +269,6 @@ impl View {
         active: bool,
         blocked: bool,
         busy: bool,
-        message: &str,
         form: &Form,
     ) -> Option<Action> {
         let mut action = None;
@@ -246,9 +291,6 @@ impl View {
                     if busy {
                         ui.spinner();
                         ui.label("Обработка…");
-                    } else if !message.is_empty() {
-                        ui.add(egui::Label::new(message).truncate())
-                            .on_hover_text(message);
                     } else if !active {
                         ui.weak("Режим просмотра");
                     } else if form.manual {
@@ -281,7 +323,9 @@ impl View {
             response.request_focus();
             self.focus_search = false
         }
-        ui.checkbox(&mut self.fresh, "Только новые");
+        let mut only_new = !self.include_used;
+        ui.checkbox(&mut only_new, "Только новые");
+        self.include_used = !only_new;
         let filter = self.search.to_lowercase();
         let folder = version.rsplit_once('/').map_or("", |(dir, _)| dir);
         let mut rows = Vec::new();
@@ -297,7 +341,7 @@ impl View {
             if !used {
                 new += 1
             }
-            if (self.fresh && used) || !path.to_lowercase().contains(&filter) {
+            if (only_new && used) || !path.to_lowercase().contains(&filter) {
                 continue;
             }
             let mut hidden = false;
@@ -568,12 +612,14 @@ impl View {
         prefs: &mut Preferences,
         defaults: Option<&mut Form>,
         catalog: &Catalog,
+        feedback: Feedback<'_>,
     ) -> Option<Action> {
         let mut action = None;
         egui::Window::new("Настройки")
             .open(&mut self.settings)
             .default_width(540.)
             .show(ctx, |ui| {
+                feedback.show(ui);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Тема");
                     for (value, label) in theme::CHOICES {
@@ -656,10 +702,6 @@ impl View {
                                 Some(Action::List(self.section, self.old.clone(), String::new()))
                         }
                     });
-                    if action.is_some() {
-                        self.old.clear();
-                        self.value.clear()
-                    }
                 }
                 ui.small("Параметры формы сохраняются для каждого проекта автоматически.");
             });

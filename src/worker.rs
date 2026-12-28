@@ -1,8 +1,8 @@
 //! Serializes filesystem and database operations away from the event loop.
 use crate::{
     changelog::Form,
-    filesystem,
-    project::{Project, Result, read},
+    filesystem::{self, EntryKind},
+    project::{Project, Result, is_master, read},
     storage::{Catalog, Preferences, Storage},
 };
 use eframe::egui;
@@ -12,12 +12,20 @@ use std::{
     thread,
 };
 
+#[derive(Clone, Copy)]
+pub(crate) enum SaveMode {
+    Auto,
+    Explicit,
+    CloseProject,
+    Exit,
+}
+
 pub(crate) enum Job {
     Open(PathBuf, String),
     Refresh(Arc<Project>, String),
-    Browse(PathBuf, Arc<()>),
+    Browse(PathBuf, Arc<()>, bool),
     Preview(Arc<Project>, String),
-    Save(Preferences, String, Box<Form>),
+    Save(Preferences, String, Box<Form>, SaveMode),
     Apply(Arc<Project>, String, Box<Form>, bool),
     Undo(Arc<Project>, String),
     List(String, usize, String, String),
@@ -30,7 +38,7 @@ pub(crate) enum Reply {
     Preview(String, Result<String>),
     Catalog(Catalog),
     Confirm(Vec<String>),
-    Saved(Result<()>),
+    Saved(SaveMode, Result<()>),
     Failed(String),
     Stopped,
 }
@@ -103,8 +111,16 @@ fn process(db: &mut Storage, job: Job) -> Result<Reply> {
                 "Проект открыт".to_owned(),
             )
         }
-        Job::Browse(path, token) => {
+        Job::Browse(path, token, master_only) => {
             let result = filesystem::read_directory(&path, || Arc::strong_count(&token) == 1)
+                .map(|mut directory| {
+                    if master_only {
+                        directory.entries.retain(|entry| {
+                            matches!(entry.kind, EntryKind::Folder) || is_master(&entry.path)
+                        });
+                    }
+                    directory
+                })
                 .map_err(|e| e.to_string());
             return Ok(Reply::Directory(token, result));
         }
@@ -121,8 +137,15 @@ fn process(db: &mut Storage, job: Job) -> Result<Reply> {
             fresh.version(&version)?;
             (fresh, version, None, "Данные обновлены".into())
         }
-        Job::Save(prefs, version, form) => {
-            return Ok(Reply::Saved(db.save(&prefs, &version, &form)));
+        Job::Save(mut prefs, version, form, mode) => {
+            let project = prefs.last.clone();
+            if matches!(mode, SaveMode::CloseProject) {
+                prefs.last.clear();
+            }
+            return Ok(Reply::Saved(
+                mode,
+                db.save(&prefs, &project, &version, &form),
+            ));
         }
         Job::List(key, index, old, new) => {
             db.update_list(index, &old, &new)?;
@@ -137,7 +160,8 @@ fn process(db: &mut Storage, job: Job) -> Result<Reply> {
             db.remember_form(&form)?;
             let message = format!("Добавлены {} в {}", edit.ids.join(", "), version);
             db.write(&project, &version, &edit.text, &message)?;
-            let fresh = Project::load(&project.master)?;
+            let fresh = Project::load(&project.master)
+                .map_err(|error| format!("XML сохранён, но проект не обновился. {error}"))?;
             let mut next = *form;
             next.items.clear();
             next.xml.clear();
@@ -145,7 +169,12 @@ fn process(db: &mut Storage, job: Job) -> Result<Reply> {
             next.number.clear();
             next.labels.clear();
             next.comment.clear();
-            (fresh, version, Some(Box::new(next)), message)
+            (
+                fresh,
+                version,
+                Some(Box::new(next)),
+                format!("Всё сохранено. {message}"),
+            )
         }
         Job::Undo(project, version) => {
             db.undo(&project, &version)?;
@@ -153,7 +182,7 @@ fn process(db: &mut Storage, job: Job) -> Result<Reply> {
                 Project::load(&project.master)?,
                 version,
                 None,
-                "Добавление отменено".into(),
+                "Всё сохранено. Добавление отменено.".into(),
             )
         }
         Job::Stop => unreachable!("stop handled by receiver"),
@@ -192,8 +221,60 @@ mod tests {
         )
         .unwrap();
         fs::write(root.join("sample.sql"), "select 1;").unwrap();
+        let alternate = root.join("alternate.xml");
+        fs::copy(&master, &alternate).unwrap();
+        assert_eq!(
+            Project::load(&alternate).unwrap_err(),
+            "Выберите master.xml проекта Liquibase"
+        );
         exercise(&master, "sample.sql");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn closes_project_and_keeps_its_latest_draft() {
+        let mut db = Storage::open(std::path::Path::new(":memory:")).unwrap();
+        let prefs = Preferences {
+            last: "/project/master.xml".into(),
+            ..Default::default()
+        };
+        let version = "version.xml".to_owned();
+        let mut form = Form {
+            number: "12".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            process(
+                &mut db,
+                Job::Save(
+                    prefs.clone(),
+                    version.clone(),
+                    Box::new(form.clone()),
+                    SaveMode::Explicit,
+                ),
+            )
+            .unwrap(),
+            Reply::Saved(SaveMode::Explicit, Ok(()))
+        ));
+        assert_eq!(db.preferences().unwrap().last, prefs.last);
+        assert_eq!(db.form(&prefs.last, &version).unwrap(), form);
+
+        form.number = "13".into();
+        assert!(matches!(
+            process(
+                &mut db,
+                Job::Save(
+                    prefs.clone(),
+                    version.clone(),
+                    Box::new(form.clone()),
+                    SaveMode::CloseProject,
+                ),
+            )
+            .unwrap(),
+            Reply::Saved(SaveMode::CloseProject, Ok(()))
+        ));
+        assert!(db.preferences().unwrap().last.is_empty());
+        assert_eq!(db.form(&prefs.last, &version).unwrap(), form);
     }
 
     fn exercise(master: &std::path::Path, sql: &str) {

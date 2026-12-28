@@ -2,10 +2,10 @@
 use crate::{
     changelog::Form,
     filesystem::Directory,
-    project::Project,
+    project::{Project, is_master},
     storage::{Catalog, Preferences},
     ui::{self, Action, browser},
-    worker::{self, Job, Reply},
+    worker::{self, Job, Reply, SaveMode},
 };
 use eframe::egui::{self, Key, Modifiers, ViewportCommand};
 use std::{
@@ -43,6 +43,7 @@ pub(crate) struct Editor {
     ready: bool,
     message: String,
     error: String,
+    autosave_error: String,
     save_due: Option<Instant>,
     closing: bool,
     stopped: bool,
@@ -71,6 +72,7 @@ impl Editor {
             busy: false,
             ready: false,
             message: String::new(),
+            autosave_error: String::new(),
             save_due: None,
             closing: false,
             stopped: false,
@@ -80,11 +82,13 @@ impl Editor {
     fn send(&mut self, job: Job) {
         if self.jobs.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
             self.busy = false;
+            self.closing = false;
+            self.message.clear();
             self.error = "Фоновая задача остановлена. Перезапустите программу.".into();
         }
     }
-    fn save(&mut self) {
-        if self.ready && !self.closing {
+    fn save(&mut self, mode: SaveMode) {
+        if self.ready && (!self.closing || matches!(mode, SaveMode::Exit)) {
             let editable = self
                 .project
                 .as_ref()
@@ -94,17 +98,24 @@ impl Editor {
             } else {
                 String::new()
             };
+            if !matches!(mode, SaveMode::Auto) {
+                self.busy = true;
+                self.message.clear();
+                self.error.clear();
+            }
             self.send(Job::Save(
                 self.prefs.clone(),
                 version,
                 Box::new(self.form.clone()),
+                mode,
             ));
             self.save_due = None;
         }
     }
     fn run(&mut self, job: Job) {
-        self.save();
+        self.save(SaveMode::Auto);
         self.busy = true;
+        self.message.clear();
         self.error.clear();
         self.send(job);
     }
@@ -114,7 +125,8 @@ impl Editor {
             browser.token = Some(token.clone());
             browser.path = path.clone();
             browser.error.clear();
-            self.send(Job::Browse(path, token))
+            let master_only = browser.rollback.is_none();
+            self.send(Job::Browse(path, token, master_only))
         }
     }
     fn changed(&mut self) {
@@ -127,6 +139,16 @@ impl Editor {
         }
         self.save_due = Some(Instant::now() + Duration::from_millis(300));
     }
+
+    fn show_status(&self, ui: &mut egui::Ui) {
+        ui::Feedback {
+            error: &self.error,
+            message: if self.busy { "" } else { &self.message },
+            autosave_error: &self.autosave_error,
+        }
+        .show(ui);
+    }
+
     fn receive(&mut self, ctx: &egui::Context, reply: Reply) {
         match reply {
             Reply::Ready(prefs, catalog) => {
@@ -189,6 +211,8 @@ impl Editor {
             Reply::Catalog(catalog) => {
                 self.catalog = catalog;
                 self.busy = false;
+                self.view.clear_catalog_input();
+                self.message = "Всё сохранено.".into();
             }
             Reply::Confirm(files) => {
                 self.busy = false;
@@ -198,9 +222,39 @@ impl Editor {
                 self.busy = false;
                 self.error = e;
             }
-            Reply::Saved(result) => {
-                if let Err(error) = result {
-                    self.error = error
+            Reply::Saved(mode, result) => {
+                self.autosave_error.clear();
+                if !matches!(mode, SaveMode::Auto) {
+                    self.busy = false;
+                }
+                match (mode, result) {
+                    (SaveMode::Auto, Err(error)) => {
+                        self.autosave_error =
+                            format!("Не удалось автоматически сохранить данные. {error}");
+                    }
+                    (_, Err(error)) => {
+                        self.closing = false;
+                        self.error = format!("Не удалось сохранить данные проекта. {error}");
+                    }
+                    (SaveMode::Explicit, Ok(())) => {
+                        self.message = "Всё сохранено.".into();
+                    }
+                    (SaveMode::CloseProject, Ok(())) => {
+                        self.prefs.last.clear();
+                        self.project = None;
+                        self.version.clear();
+                        self.form = Form::default();
+                        self.previous_form = Form::default();
+                        self.view = ui::View::default();
+                        self.catalog.history.clear();
+                        self.catalog.backups.clear();
+                        self.message = "Данные сохранены. Проект закрыт.".into();
+                    }
+                    (SaveMode::Exit, Ok(())) => {
+                        self.busy = true;
+                        self.send(Job::Stop);
+                    }
+                    (SaveMode::Auto, Ok(())) => {}
                 }
             }
             Reply::Stopped => {
@@ -239,9 +293,11 @@ impl Editor {
                     return;
                 };
                 match other {
+                    Action::SaveProject => self.save(SaveMode::Explicit),
+                    Action::CloseProject => self.save(SaveMode::CloseProject),
                     Action::Version(version) => {
                         if project.version(&version).is_ok_and(|v| !v.active) {
-                            self.save();
+                            self.save(SaveMode::Auto);
                             self.version = version;
                             self.form = Form::default();
                             self.changed();
@@ -319,12 +375,7 @@ impl Editor {
             return;
         }
         match action {
-            Some(browser::Action::Open(path))
-                if b.rollback.is_none()
-                    && path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("xml")) =>
-            {
+            Some(browser::Action::Open(path)) if b.rollback.is_none() && is_master(&path) => {
                 self.browser = None;
                 self.action(Action::Open(path));
             }
@@ -348,14 +399,11 @@ impl Editor {
                         item.rollback_search = name;
                     }
                     self.browser = None;
-                } else if path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
-                {
+                } else if is_master(&path) {
                     self.browser = None;
                     self.action(Action::Open(path))
                 } else {
-                    b.error = "Выберите XML проекта".into()
+                    b.error = "Выберите master.xml проекта Liquibase".into()
                 }
             }
             None => {}
@@ -436,17 +484,17 @@ impl eframe::App for Editor {
             && self.replies.is_some()
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            if !self.closing {
-                if !self.busy {
-                    self.save()
-                }
-                self.closing = true;
-                self.send(Job::Stop);
-            }
+            self.closing = true;
         }
-        if let Some(due) = self.save_due {
+        if self.closing && !self.busy && !self.stopped && self.replies.is_some() {
+            self.save(SaveMode::Exit);
+        }
+        if let Some(due) = self.save_due
+            && !self.busy
+            && !self.closing
+        {
             if due <= Instant::now() {
-                self.save()
+                self.save(SaveMode::Auto)
             } else {
                 ctx.request_repaint_after(due.saturating_duration_since(Instant::now()))
             }
@@ -488,6 +536,9 @@ impl eframe::App for Editor {
             if shortcut(Key::O) {
                 action = Some(Action::Browse(None))
             }
+            if self.project.is_some() && shortcut(Key::S) {
+                action = Some(Action::SaveProject)
+            }
             if shortcut(Key::F) {
                 self.view.focus_search = true;
             }
@@ -513,9 +564,12 @@ impl eframe::App for Editor {
                         .header(ui, self.project.as_deref(), &self.version, &self.catalog)
                         .or(action.take());
                 });
-                if !self.error.is_empty() {
-                    ui.colored_label(ui.visuals().error_fg_color, &self.error);
-                    if !self.ready && ui.button("Повторить запуск").clicked() {
+                if self.project.is_none() {
+                    self.show_status(ui);
+                    if !self.error.is_empty()
+                        && !self.ready
+                        && ui.button("Повторить запуск").clicked()
+                    {
                         *self = Self::new(&ctx);
                     }
                 }
@@ -524,9 +578,10 @@ impl eframe::App for Editor {
             egui::Panel::bottom("footer")
                 .frame(ui::theme::surface(ui))
                 .show(ui, |ui| {
+                    self.show_status(ui);
                     action = self
                         .view
-                        .footer(ui, active, blocked, self.busy, &self.message, &self.form)
+                        .footer(ui, active, blocked, self.busy, &self.form)
                         .or(action.take());
                 });
             ui.add_enabled_ui(!blocked, |ui| {
@@ -557,6 +612,11 @@ impl eframe::App for Editor {
                         &mut self.prefs,
                         active.then_some(&mut self.form),
                         &self.catalog,
+                        ui::Feedback {
+                            error: &self.error,
+                            message: &self.message,
+                            autosave_error: &self.autosave_error,
+                        },
                     )
                     .or(action)
             }
@@ -567,6 +627,7 @@ impl eframe::App for Editor {
             ctx.request_repaint();
         }
         if self.previous_form != self.form {
+            self.message.clear();
             if self.previous_form.manual
                 && self.form.manual
                 && self.previous_form.xml == self.form.xml

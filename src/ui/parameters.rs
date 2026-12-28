@@ -12,7 +12,12 @@ pub(super) fn field(ui: &mut Ui, label: &str, value: &mut String, choices: &[Str
     ui.push_id(label, |ui| {
         let label_response = ui.label(RichText::new(label).small().weak());
         ui.horizontal(|ui| {
-            let choices_width = if choices.is_empty() { 0. } else { 43. };
+            let spacing = ui.spacing();
+            let choices_width = if choices.is_empty() {
+                0.
+            } else {
+                spacing.icon_width + 2. * spacing.button_padding.x + spacing.item_spacing.x + 18.
+            };
             ui.add(
                 TextEdit::singleline(value)
                     .hint_text(hint)
@@ -68,7 +73,13 @@ pub(super) fn show(
             "Введите автора",
         );
         field(ui, "Префикс", &mut form.prefix, &catalog.lists[2], "GROM");
-        field(ui, "Номер", &mut form.number, &[], "6500");
+        field(
+            ui,
+            "Номер или код",
+            &mut form.number,
+            &[],
+            "6500 или my_test",
+        );
     });
     section(ui, "Поведение", false, |ui| {
         flags(ui, &mut form.flags)
@@ -133,8 +144,9 @@ pub(super) fn show(
                 if !item.rollback.is_empty() {
                     ui.small(format!("Откат — {}", item.rollback));
                 }
-                ui.collapsing("Параметры файла и rollback", |ui| {
-                    ui.horizontal_wrapped(|ui| {
+                let details = egui::CollapsingHeader::new("Параметры файла и rollback")
+                    .wrap_mode(egui::TextWrapMode::Wrap)
+                    .show_unindented(ui, |ui| {
                         field(
                             ui,
                             "Context",
@@ -153,27 +165,38 @@ pub(super) fn show(
                                 &form.labels
                             },
                         );
-                    });
-                    let mut own = item.flags.is_some();
-                    if ui.checkbox(&mut own, "Свои флажки").changed() {
-                        item.flags = own.then(|| form.flags.clone())
-                    }
-                    if let Some(local) = &mut item.flags {
-                        flags(ui, local)
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Выбрать rollback…").clicked() {
-                            action = Some(Action::Browse(Some(item.path.clone())))
+                        let mut own = item.flags.is_some();
+                        if ui.checkbox(&mut own, "Свои флажки").changed() {
+                            item.flags = own.then(|| form.flags.clone())
                         }
-                        if !item.rollback.is_empty() {
-                            ui.label(&item.rollback);
-                            if ui.button("Убрать откат").clicked() {
+                        if let Some(local) = &mut item.flags {
+                            flags(ui, local)
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Выбрать rollback…").clicked() {
+                                action = Some(Action::Browse(Some(item.path.clone())))
+                            }
+                            if !item.rollback.is_empty() && ui.button("Убрать откат").clicked()
+                            {
                                 item.rollback.clear();
                                 item.rollback_search.clear();
                             }
-                        }
+                        });
                     });
-                });
+                let header = &details.header_response;
+                let scroll_id = header.id.with("scroll_on_open");
+                if header.changed() {
+                    let open = egui::collapsing_header::CollapsingState::load(ui.ctx(), header.id)
+                        .is_some_and(|state| state.is_open());
+                    ui.data_mut(|data| data.insert_temp(scroll_id, open));
+                }
+                // Scroll after the opening animation, when the body has its full height.
+                if details.fully_open()
+                    && let Some(body) = details.body_response
+                    && ui.data_mut(|data| data.remove_temp::<bool>(scroll_id)) == Some(true)
+                {
+                    ui.scroll_to_rect(header.rect.union(body.rect), None);
+                }
                 if !item.flags.as_ref().unwrap_or(&form.flags).relative {
                     field(
                         ui,
