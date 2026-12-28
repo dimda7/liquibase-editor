@@ -31,6 +31,16 @@ pub(crate) struct Storage(Connection);
 fn error(e: impl std::fmt::Display) -> String {
     format!("SQLite — {e}")
 }
+
+fn open_error(path: &Path, cause: rusqlite::Error) -> String {
+    let message = match cause.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+            "База занята. Закройте другой экземпляр редактора и нажмите «Повторить запуск». Если он приостановлен через Ctrl+Z, сначала возобновите его командой fg в том же терминале."
+        }
+        _ => "Не удалось открыть базу редактора.",
+    };
+    format!("{message}\n{} — {cause}", path.display())
+}
 fn encode(value: &impl Serialize) -> Result<String> {
     quick_xml::se::to_string(value).map_err(error)
 }
@@ -41,9 +51,10 @@ fn decode<T: serde::de::DeserializeOwned>(s: &str) -> Result<T> {
 const TABLES: [&str; 3] = ["authors", "contexts", "task_prefixes"];
 impl Storage {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path).map_err(error)?;
+        let db = Connection::open(path).map_err(|cause| open_error(path, cause))?;
         db.busy_timeout(std::time::Duration::from_secs(3))
-            .map_err(error)?;
+            .map_err(|cause| open_error(path, cause))?;
+        // Keep recovery and XML replacement exclusive across editor processes.
         db.execute_batch("
         PRAGMA locking_mode=EXCLUSIVE;
         BEGIN EXCLUSIVE;
@@ -59,7 +70,7 @@ impl Storage {
         CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY, project TEXT, date TEXT DEFAULT (datetime('now','localtime')), message TEXT);
         CREATE TABLE IF NOT EXISTS backups(id INTEGER PRIMARY KEY, project TEXT, version TEXT, date TEXT DEFAULT (datetime('now','localtime')), original BLOB, written BLOB, action TEXT, pending INTEGER);
         CREATE UNIQUE INDEX IF NOT EXISTS one_pending_write ON backups(project) WHERE pending=1;
-        COMMIT;").map_err(error)?;
+        COMMIT;").map_err(|cause| open_error(path, cause))?;
         Ok(Self(db))
     }
     pub fn preferences(&self) -> Result<Preferences> {
