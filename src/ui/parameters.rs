@@ -78,7 +78,7 @@ pub(super) fn show(
             "Номер или код",
             &mut form.number,
             &[],
-            "6500 или Тест42",
+            "6500 или my_test",
         );
     });
     section(ui, "Поведение", false, |ui| {

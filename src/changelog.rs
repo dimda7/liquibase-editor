@@ -187,8 +187,8 @@ impl Form {
             return Err("Заполните автора, префикс задачи и контекст".into());
         }
         let code = self.number.trim();
-        if code.is_empty() || !code.chars().all(char::is_alphanumeric) {
-            return Err("Введите номер или код задачи буквами и цифрами".into());
+        if code.is_empty() || !code.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
+            return Err("Код задачи должен содержать только буквы, цифры и подчёркивания".into());
         }
         if self.items.is_empty() {
             return Err("Отметьте хотя бы один SQL-файл".into());
@@ -405,7 +405,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_letters_and_digits_from_multiple_scripts_in_task_codes() {
+    fn accepts_unicode_letters_digits_and_underscores_in_task_codes() {
         let mut form = Form {
             author: "Tester".into(),
             items: vec![Item {
@@ -414,7 +414,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        for code in ["6500", "test", "Тест42", "版本٢"] {
+        for code in ["6500", "test", "Тест42", "版本٢", "my_test"] {
             form.number = code.into();
             assert!(form.validate().is_ok());
             let xml = form.generate("version.xml", &BTreeSet::new(), "    ");
