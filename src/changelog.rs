@@ -186,8 +186,9 @@ impl Form {
         {
             return Err("Заполните автора, префикс задачи и контекст".into());
         }
-        if self.number.is_empty() || !self.number.bytes().all(|b| b.is_ascii_digit()) {
-            return Err("Введите номер задачи цифрами".into());
+        let code = self.number.trim();
+        if code.is_empty() || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err("Введите номер или код задачи латинскими буквами и цифрами".into());
         }
         if self.items.is_empty() {
             return Err("Отметьте хотя бы один SQL-файл".into());
@@ -402,6 +403,26 @@ pub(crate) fn append(source: &str, xml: &str, indent: &str) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accepts_a_text_task_code() {
+        let mut form = Form {
+            author: "Tester".into(),
+            number: "test".into(),
+            items: vec![Item {
+                path: "view.sql".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(form.validate().is_ok());
+        assert_eq!(form.ids(&BTreeSet::new()), ["GROM-test"]);
+
+        for invalid in ["", "two words", "test/2"] {
+            form.number = invalid.into();
+            assert!(form.validate().is_err());
+        }
+    }
 
     #[test]
     fn continues_task_numbering_and_escapes_text() {
