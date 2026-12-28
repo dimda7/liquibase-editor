@@ -208,13 +208,16 @@ impl View {
                                         .desired_width(f32::INFINITY),
                                 );
                                 ui.horizontal_wrapped(|ui| {
-                                    let has_address = !self.address.trim().is_empty();
-                                    if theme::primary(ui, has_address, "Открыть проект").clicked()
+                                    if theme::primary(ui, true, "Открыть проект").clicked()
                                         || response.lost_focus()
                                             && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                                            && has_address
                                     {
-                                        action = Some(Action::Open(self.address.trim().into()));
+                                        let path = self.address.trim();
+                                        action = Some(if path.is_empty() {
+                                            Action::Browse(None)
+                                        } else {
+                                            Action::Open(path.into())
+                                        });
                                     }
                                     if ui.button("Выбрать файл…").clicked() {
                                         action = Some(Action::Browse(None));
