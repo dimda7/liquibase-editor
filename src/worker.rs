@@ -17,6 +17,7 @@ pub(crate) enum SaveMode {
     Auto,
     Explicit,
     CloseProject,
+    Exit,
 }
 
 pub(crate) enum Job {
@@ -159,7 +160,8 @@ fn process(db: &mut Storage, job: Job) -> Result<Reply> {
             db.remember_form(&form)?;
             let message = format!("Добавлены {} в {}", edit.ids.join(", "), version);
             db.write(&project, &version, &edit.text, &message)?;
-            let fresh = Project::load(&project.master)?;
+            let fresh = Project::load(&project.master)
+                .map_err(|error| format!("XML сохранён, но проект не обновился. {error}"))?;
             let mut next = *form;
             next.items.clear();
             next.xml.clear();
@@ -167,7 +169,12 @@ fn process(db: &mut Storage, job: Job) -> Result<Reply> {
             next.number.clear();
             next.labels.clear();
             next.comment.clear();
-            (fresh, version, Some(Box::new(next)), message)
+            (
+                fresh,
+                version,
+                Some(Box::new(next)),
+                format!("Всё сохранено. {message}"),
+            )
         }
         Job::Undo(project, version) => {
             db.undo(&project, &version)?;
@@ -175,7 +182,7 @@ fn process(db: &mut Storage, job: Job) -> Result<Reply> {
                 Project::load(&project.master)?,
                 version,
                 None,
-                "Добавление отменено".into(),
+                "Всё сохранено. Добавление отменено.".into(),
             )
         }
         Job::Stop => unreachable!("stop handled by receiver"),

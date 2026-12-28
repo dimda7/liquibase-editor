@@ -317,6 +317,7 @@ impl Storage {
             return Err(reason);
         }
         self.finish(&key, id)
+            .map_err(|error| format!("XML сохранён, но журнал записи не обновился. {error}"))
     }
     pub fn undo(&mut self, project: &Project, version: &str) -> Result<()> {
         let (before, after, action): (Vec<u8>, Vec<u8>, String) = self

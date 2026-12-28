@@ -70,7 +70,32 @@ pub(crate) enum Action {
     Manual,
 }
 
+pub(crate) struct Feedback<'a> {
+    pub error: &'a str,
+    pub message: &'a str,
+    pub autosave_error: &'a str,
+}
+
+impl Feedback<'_> {
+    pub fn show(&self, ui: &mut Ui) {
+        let error_color = ui.visuals().error_fg_color;
+        if !self.error.is_empty() {
+            ui.colored_label(error_color, self.error);
+        } else if !self.message.is_empty() {
+            ui.label(self.message);
+        }
+        if !self.autosave_error.is_empty() {
+            ui.colored_label(error_color, self.autosave_error);
+        }
+    }
+}
+
 impl View {
+    pub fn clear_catalog_input(&mut self) {
+        self.old.clear();
+        self.value.clear();
+    }
+
     pub fn header(
         &mut self,
         ui: &mut Ui,
@@ -244,7 +269,6 @@ impl View {
         active: bool,
         blocked: bool,
         busy: bool,
-        message: &str,
         form: &Form,
     ) -> Option<Action> {
         let mut action = None;
@@ -267,9 +291,6 @@ impl View {
                     if busy {
                         ui.spinner();
                         ui.label("Обработка…");
-                    } else if !message.is_empty() {
-                        ui.add(egui::Label::new(message).truncate())
-                            .on_hover_text(message);
                     } else if !active {
                         ui.weak("Режим просмотра");
                     } else if form.manual {
@@ -589,12 +610,14 @@ impl View {
         prefs: &mut Preferences,
         defaults: Option<&mut Form>,
         catalog: &Catalog,
+        feedback: Feedback<'_>,
     ) -> Option<Action> {
         let mut action = None;
         egui::Window::new("Настройки")
             .open(&mut self.settings)
             .default_width(540.)
             .show(ctx, |ui| {
+                feedback.show(ui);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Тема");
                     for (value, label) in theme::CHOICES {
@@ -677,10 +700,6 @@ impl View {
                                 Some(Action::List(self.section, self.old.clone(), String::new()))
                         }
                     });
-                    if action.is_some() {
-                        self.old.clear();
-                        self.value.clear()
-                    }
                 }
                 ui.small("Параметры формы сохраняются для каждого проекта автоматически.");
             });
