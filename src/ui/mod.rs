@@ -7,13 +7,16 @@ pub(crate) mod theme;
 mod xml;
 use crate::{
     changelog::{Form, Item},
-    project::Project,
+    project::{Project, is_master},
     storage::{Catalog, Preferences},
 };
 use eframe::egui::{self, Button, ComboBox, Panel, RichText, ScrollArea, TextEdit, Ui};
 use parameters::{field, flags};
 pub(crate) use path::display_path;
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 #[derive(Default, PartialEq)]
 enum Tab {
@@ -54,6 +57,8 @@ pub(crate) struct View {
 
 pub(crate) enum Action {
     Open(PathBuf),
+    CloseProject,
+    SaveProject,
     Browse(Option<String>),
     Version(String),
     Refresh,
@@ -103,16 +108,29 @@ impl View {
                 }
             }
             if ui
-                .button("Открыть…")
+                .button("Открыть проект")
                 .on_hover_text("Выбрать master.xml  Ctrl+O")
                 .clicked()
             {
                 action = Some(Action::Browse(None))
             }
+            if ui
+                .add_enabled(project.is_some(), Button::new("Сохранить проект"))
+                .on_hover_text("Сохранить черновик  Ctrl+S")
+                .clicked()
+            {
+                action = Some(Action::SaveProject);
+            }
+            if ui
+                .add_enabled(project.is_some(), Button::new("Закрыть проект"))
+                .clicked()
+            {
+                action = Some(Action::CloseProject);
+            }
             ComboBox::from_id_salt("recent")
                 .selected_text("Недавние")
                 .show_ui(ui, |ui| {
-                    for path in &catalog.projects {
+                    for path in catalog.projects.iter().filter(|p| is_master(Path::new(p))) {
                         if ui
                             .button(display_path(std::path::Path::new(path)).as_ref())
                             .clicked()
@@ -191,7 +209,7 @@ impl View {
                                 );
                                 ui.horizontal_wrapped(|ui| {
                                     let has_address = !self.address.trim().is_empty();
-                                    if theme::primary(ui, has_address, "Открыть").clicked()
+                                    if theme::primary(ui, has_address, "Открыть проект").clicked()
                                         || response.lost_focus()
                                             && ui.input(|input| input.key_pressed(egui::Key::Enter))
                                             && has_address

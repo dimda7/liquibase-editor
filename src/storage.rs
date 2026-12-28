@@ -147,14 +147,20 @@ impl Storage {
             .map_err(error)?;
         value.map_or_else(|| Ok(Form::default()), |s| decode(&s))
     }
-    pub fn save(&mut self, prefs: &Preferences, version: &str, form: &Form) -> Result<()> {
+    pub fn save(
+        &mut self,
+        prefs: &Preferences,
+        project: &str,
+        version: &str,
+        form: &Form,
+    ) -> Result<()> {
         let tx = self.0.transaction().map_err(error)?;
         tx.execute(
             "INSERT OR REPLACE INTO settings VALUES(1,?)",
             [encode(prefs)?],
         )
         .map_err(error)?;
-        if !version.is_empty() && !prefs.last.is_empty() {
+        if !version.is_empty() && !project.is_empty() {
             let defaults = Form {
                 author: form.author.clone(),
                 prefix: form.prefix.clone(),
@@ -164,12 +170,12 @@ impl Storage {
             };
             tx.execute(
                 "INSERT OR REPLACE INTO project_settings VALUES(?,?,?)",
-                params![prefs.last, version, encode(&defaults)?],
+                params![project, version, encode(&defaults)?],
             )
             .map_err(error)?;
             tx.execute(
                 "INSERT OR REPLACE INTO drafts VALUES(?,?,?)",
-                params![prefs.last, version, encode(form)?],
+                params![project, version, encode(form)?],
             )
             .map_err(error)?;
         }
@@ -377,7 +383,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        db.save(&prefs, "version.xml", &form).unwrap();
+        db.save(&prefs, &prefs.last, "version.xml", &form).unwrap();
         assert_eq!(db.preferences().unwrap(), prefs);
         assert_eq!(db.form(&prefs.last, "version.xml").unwrap(), form);
         assert_eq!(

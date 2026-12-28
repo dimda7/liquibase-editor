@@ -2,10 +2,10 @@
 use crate::{
     changelog::Form,
     filesystem::Directory,
-    project::Project,
+    project::{Project, is_master},
     storage::{Catalog, Preferences},
     ui::{self, Action, browser},
-    worker::{self, Job, Reply},
+    worker::{self, Job, Reply, SaveMode},
 };
 use eframe::egui::{self, Key, Modifiers, ViewportCommand};
 use std::{
@@ -83,7 +83,7 @@ impl Editor {
             self.error = "Фоновая задача остановлена. Перезапустите программу.".into();
         }
     }
-    fn save(&mut self) {
+    fn save(&mut self, mode: SaveMode) {
         if self.ready && !self.closing {
             let editable = self
                 .project
@@ -94,16 +94,21 @@ impl Editor {
             } else {
                 String::new()
             };
+            if !matches!(mode, SaveMode::Auto) {
+                self.busy = true;
+                self.error.clear();
+            }
             self.send(Job::Save(
                 self.prefs.clone(),
                 version,
                 Box::new(self.form.clone()),
+                mode,
             ));
             self.save_due = None;
         }
     }
     fn run(&mut self, job: Job) {
-        self.save();
+        self.save(SaveMode::Auto);
         self.busy = true;
         self.error.clear();
         self.send(job);
@@ -114,7 +119,8 @@ impl Editor {
             browser.token = Some(token.clone());
             browser.path = path.clone();
             browser.error.clear();
-            self.send(Job::Browse(path, token))
+            let master_only = browser.rollback.is_none();
+            self.send(Job::Browse(path, token, master_only))
         }
     }
     fn changed(&mut self) {
@@ -198,9 +204,25 @@ impl Editor {
                 self.busy = false;
                 self.error = e;
             }
-            Reply::Saved(result) => {
-                if let Err(error) = result {
-                    self.error = error
+            Reply::Saved(mode, result) => {
+                if !matches!(mode, SaveMode::Auto) {
+                    self.busy = false;
+                }
+                match (mode, result) {
+                    (_, Err(error)) => self.error = error,
+                    (SaveMode::Explicit, Ok(())) => self.message = "Проект сохранён".into(),
+                    (SaveMode::CloseProject, Ok(())) => {
+                        self.prefs.last.clear();
+                        self.project = None;
+                        self.version.clear();
+                        self.form = Form::default();
+                        self.previous_form = Form::default();
+                        self.view = ui::View::default();
+                        self.catalog.history.clear();
+                        self.catalog.backups.clear();
+                        self.message = "Проект закрыт".into();
+                    }
+                    (SaveMode::Auto, Ok(())) => {}
                 }
             }
             Reply::Stopped => {
@@ -239,9 +261,11 @@ impl Editor {
                     return;
                 };
                 match other {
+                    Action::SaveProject => self.save(SaveMode::Explicit),
+                    Action::CloseProject => self.save(SaveMode::CloseProject),
                     Action::Version(version) => {
                         if project.version(&version).is_ok_and(|v| !v.active) {
-                            self.save();
+                            self.save(SaveMode::Auto);
                             self.version = version;
                             self.form = Form::default();
                             self.changed();
@@ -319,12 +343,7 @@ impl Editor {
             return;
         }
         match action {
-            Some(browser::Action::Open(path))
-                if b.rollback.is_none()
-                    && path
-                        .extension()
-                        .is_some_and(|ext| ext.eq_ignore_ascii_case("xml")) =>
-            {
+            Some(browser::Action::Open(path)) if b.rollback.is_none() && is_master(&path) => {
                 self.browser = None;
                 self.action(Action::Open(path));
             }
@@ -348,14 +367,11 @@ impl Editor {
                         item.rollback_search = name;
                     }
                     self.browser = None;
-                } else if path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
-                {
+                } else if is_master(&path) {
                     self.browser = None;
                     self.action(Action::Open(path))
                 } else {
-                    b.error = "Выберите XML проекта".into()
+                    b.error = "Выберите master.xml проекта Liquibase".into()
                 }
             }
             None => {}
@@ -438,15 +454,18 @@ impl eframe::App for Editor {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             if !self.closing {
                 if !self.busy {
-                    self.save()
+                    self.save(SaveMode::Auto)
                 }
                 self.closing = true;
                 self.send(Job::Stop);
             }
         }
-        if let Some(due) = self.save_due {
+        if let Some(due) = self.save_due
+            && !self.busy
+            && !self.closing
+        {
             if due <= Instant::now() {
-                self.save()
+                self.save(SaveMode::Auto)
             } else {
                 ctx.request_repaint_after(due.saturating_duration_since(Instant::now()))
             }
@@ -488,6 +507,9 @@ impl eframe::App for Editor {
             if shortcut(Key::O) {
                 action = Some(Action::Browse(None))
             }
+            if self.project.is_some() && shortcut(Key::S) {
+                action = Some(Action::SaveProject)
+            }
             if shortcut(Key::F) {
                 self.view.focus_search = true;
             }
@@ -518,6 +540,9 @@ impl eframe::App for Editor {
                     if !self.ready && ui.button("Повторить запуск").clicked() {
                         *self = Self::new(&ctx);
                     }
+                }
+                if self.project.is_none() && !self.busy && !self.message.is_empty() {
+                    ui.label(&self.message);
                 }
             });
         if let Some(project) = &self.project {

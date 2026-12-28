@@ -9,6 +9,10 @@ use std::{
 
 pub(crate) type Result<T> = std::result::Result<T, String>;
 
+pub(crate) fn is_master(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name == "master.xml")
+}
+
 #[derive(Debug)]
 pub(crate) struct Version {
     pub name: String,
@@ -92,9 +96,15 @@ impl Project {
         self.master.to_string_lossy().into_owned()
     }
     pub fn load(master: &Path) -> Result<Arc<Self>> {
+        if !is_master(master) {
+            return Err("Выберите master.xml проекта Liquibase".into());
+        }
         let master = master
             .canonicalize()
             .map_err(|e| format!("{} — {e}", master.display()))?;
+        if !is_master(&master) {
+            return Err("Ссылка должна указывать на master.xml проекта Liquibase".into());
+        }
         let source = read(&master)?;
         let doc = changelog::parse(&source, false).map_err(|e| format!("master.xml — {e}"))?;
         let mut project = Self {
