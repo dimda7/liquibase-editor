@@ -1,4 +1,6 @@
 //! Application state, action routing and asynchronous persistence.
+mod liquibase;
+
 use crate::{
     changelog::Form,
     filesystem::Directory,
@@ -46,6 +48,7 @@ pub(crate) struct Editor {
     autosave_error: String,
     save_due: Option<Instant>,
     closing: bool,
+    commands: liquibase::Commands,
     stopped: bool,
 }
 
@@ -75,6 +78,7 @@ impl Editor {
             autosave_error: String::new(),
             save_due: None,
             closing: false,
+            commands: liquibase::Commands::default(),
             stopped: false,
         }
     }
@@ -82,6 +86,7 @@ impl Editor {
     fn send(&mut self, job: Job) {
         if self.jobs.as_ref().is_none_or(|tx| tx.send(job).is_err()) {
             self.busy = false;
+            self.commands.disconnected();
             self.closing = false;
             self.message.clear();
             self.error = "Фоновая задача остановлена. Перезапустите программу.".into();
@@ -153,6 +158,8 @@ impl Editor {
         match reply {
             Reply::Ready(prefs, catalog) => {
                 self.ready = true;
+                let request = self.commands.initialize();
+                self.send(Job::Liquibase(Box::new(request)));
                 self.prefs = prefs;
                 self.catalog = catalog;
                 ui::theme::select(ctx, self.prefs.theme);
@@ -177,6 +184,9 @@ impl Editor {
                 self.busy = false;
                 self.prefs.last = project.key();
                 self.view.address = ui::display_path(&project.master).into_owned();
+                if let Some(request) = self.commands.project(Some(&project.master)) {
+                    self.send(Job::Liquibase(Box::new(request)));
+                }
                 self.project = Some(project);
                 self.version = version;
                 self.catalog = catalog;
@@ -242,6 +252,9 @@ impl Editor {
                     (SaveMode::CloseProject, Ok(())) => {
                         self.prefs.last.clear();
                         self.project = None;
+                        if let Some(request) = self.commands.project(None) {
+                            self.send(Job::Liquibase(Box::new(request)));
+                        }
                         self.version.clear();
                         self.form = Form::default();
                         self.previous_form = Form::default();
@@ -257,6 +270,7 @@ impl Editor {
                     (SaveMode::Auto, Ok(())) => {}
                 }
             }
+            Reply::Liquibase(event) => self.commands.receive(event),
             Reply::Stopped => {
                 self.stopped = true;
                 ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -470,6 +484,7 @@ impl eframe::App for Editor {
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.replies = None;
+                    self.commands.disconnected();
                     self.busy = false;
                     if self.error.is_empty() && !self.stopped {
                         self.error = "Фоновая задача остановлена".into()
@@ -484,7 +499,7 @@ impl eframe::App for Editor {
             && self.replies.is_some()
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.closing = true;
+            self.closing = !self.commands.request_close();
         }
         if self.closing && !self.busy && !self.stopped && self.replies.is_some() {
             self.save(SaveMode::Exit);
@@ -525,13 +540,15 @@ impl eframe::App for Editor {
             || !self.ready
             || self.confirm.is_some()
             || self.browser.is_some()
-            || self.view.settings;
+            || self.view.settings
+            || self.commands.is_open();
+        let editor_blocked = blocked || self.commands.running();
         let mut action = None;
         let active = self
             .project
             .as_ref()
             .is_some_and(|p| p.version(&self.version).is_ok_and(|v| v.active));
-        if !blocked {
+        if !editor_blocked {
             let shortcut = |key| ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, key));
             if shortcut(Key::O) {
                 action = Some(Action::Browse(None))
@@ -558,12 +575,13 @@ impl eframe::App for Editor {
         egui::Panel::top("header")
             .frame(ui::theme::surface(ui))
             .show(ui, |ui| {
-                ui.add_enabled_ui(!blocked, |ui| {
+                ui.add_enabled_ui(!editor_blocked, |ui| {
                     action = self
                         .view
                         .header(ui, self.project.as_deref(), &self.version, &self.catalog)
                         .or(action.take());
                 });
+                self.commands.menu(ui, !blocked);
                 if self.project.is_none() {
                     self.show_status(ui);
                     if !self.error.is_empty()
@@ -581,10 +599,10 @@ impl eframe::App for Editor {
                     self.show_status(ui);
                     action = self
                         .view
-                        .footer(ui, active, blocked, self.busy, &self.form)
+                        .footer(ui, active, editor_blocked, self.busy, &self.form)
                         .or(action.take());
                 });
-            ui.add_enabled_ui(!blocked, |ui| {
+            ui.add_enabled_ui(!editor_blocked, |ui| {
                 action = self
                     .view
                     .editor(ui, project, &self.version, &mut self.form, &self.catalog)
@@ -595,7 +613,7 @@ impl eframe::App for Editor {
                 .view
                 .welcome(
                     ui,
-                    !blocked,
+                    !editor_blocked,
                     self.busy || !self.ready && self.error.is_empty(),
                 )
                 .or(action.take());
@@ -643,6 +661,12 @@ impl eframe::App for Editor {
             ctx.request_repaint();
         }
         self.confirm(&ctx);
+        if !self.closing
+            && let Some(request) = self.commands.window(&ctx)
+        {
+            self.send(Job::Liquibase(Box::new(request)));
+            ctx.request_repaint();
+        }
         if self.prefs.theme != old_prefs.theme {
             ui::theme::select(&ctx, self.prefs.theme)
         }

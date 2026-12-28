@@ -5,6 +5,8 @@
 mod app;
 mod changelog;
 mod filesystem;
+mod liquibase;
+mod path;
 mod project;
 mod storage;
 mod ui;

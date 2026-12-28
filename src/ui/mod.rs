@@ -1,10 +1,11 @@
 //! Editor widgets, browser and read-only previews.
 pub(crate) mod browser;
+pub(crate) mod liquibase;
 mod parameters;
-mod path;
 mod sql;
 pub(crate) mod theme;
 mod xml;
+pub(crate) use crate::path::display_path;
 use crate::{
     changelog::{Form, Item},
     project::{Project, is_master},
@@ -12,7 +13,6 @@ use crate::{
 };
 use eframe::egui::{self, Button, ComboBox, Panel, RichText, ScrollArea, TextEdit, Ui};
 use parameters::{field, flags};
-pub(crate) use path::display_path;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
