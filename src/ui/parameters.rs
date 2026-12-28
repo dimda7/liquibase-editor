@@ -73,7 +73,13 @@ pub(super) fn show(
             "Введите автора",
         );
         field(ui, "Префикс", &mut form.prefix, &catalog.lists[2], "GROM");
-        field(ui, "Номер или код", &mut form.number, &[], "6500 или test");
+        field(
+            ui,
+            "Номер или код",
+            &mut form.number,
+            &[],
+            "6500 или Тест42",
+        );
     });
     section(ui, "Поведение", false, |ui| {
         flags(ui, &mut form.flags)

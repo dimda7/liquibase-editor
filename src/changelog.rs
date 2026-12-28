@@ -187,8 +187,8 @@ impl Form {
             return Err("Заполните автора, префикс задачи и контекст".into());
         }
         let code = self.number.trim();
-        if code.is_empty() || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
-            return Err("Введите номер или код задачи латинскими буквами и цифрами".into());
+        if code.is_empty() || !code.chars().all(char::is_alphanumeric) {
+            return Err("Введите номер или код задачи буквами и цифрами".into());
         }
         if self.items.is_empty() {
             return Err("Отметьте хотя бы один SQL-файл".into());
@@ -405,20 +405,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_a_text_task_code() {
+    fn accepts_letters_and_digits_from_multiple_scripts_in_task_codes() {
         let mut form = Form {
             author: "Tester".into(),
-            number: "test".into(),
             items: vec![Item {
                 path: "view.sql".into(),
                 ..Default::default()
             }],
             ..Default::default()
         };
-        assert!(form.validate().is_ok());
-        assert_eq!(form.ids(&BTreeSet::new()), ["GROM-test"]);
+        for code in ["6500", "test", "Тест42", "版本٢"] {
+            form.number = code.into();
+            assert!(form.validate().is_ok());
+            let xml = form.generate("version.xml", &BTreeSet::new(), "    ");
+            assert_eq!(parse_fragment(&xml).unwrap()[0].id, format!("GROM-{code}"));
+        }
 
-        for invalid in ["", "two words", "test/2"] {
+        for invalid in ["", "два слова", "test/2", "🧪"] {
             form.number = invalid.into();
             assert!(form.validate().is_err());
         }
